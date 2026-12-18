@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>影像时光机 · Wayback Explorer</title>
+    <link rel="stylesheet" href="https://js.arcgis.com/4.34/esri/themes/dark/main.css" />
+    <link rel="stylesheet" href="style.css" />
+    <script src="https://js.arcgis.com/4.34/"></script>
+    <script type="module" src="app.js"></script>
+  </head>
+  <body>
+    <div id="app">
+      <nav id="rail" aria-label="模式">
+        <button class="mode-btn active" data-mode="explore" title="版本浏览">
+          <svg viewBox="0 0 24 24"><path d="M12 3 2 8l10 5 10-5-10-5Z" /><path d="m2 12 10 5 10-5" /><path d="m2 16 10 5 10-5" /></svg>
+          <span>浏览</span>
+        </button>
+        <button class="mode-btn" data-mode="swipe" title="卷帘对比">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1" /><path d="M12 2v20" /><path d="m7 12 -2 0m0 0 2-2m-2 2 2 2" /><path d="m17 12 2 0m0 0-2-2m2 2-2 2" /></svg>
+          <span>对比</span>
+        </button>
+        <button class="mode-btn" data-mode="animate" title="动画播放">
+          <svg viewBox="0 0 24 24"><path d="M7 4v16l13-8L7 4Z" /></svg>
+          <span>动画</span>
+        </button>
+        <button class="mode-btn" data-mode="region" title="区域延时视频">
+          <svg viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="1.5" /><path d="M7 7h10M7 17h10" /><path d="m11 10 3 2-3 2Z" /></svg>
+          <span>视频</span>
+        </button>
+        <button class="mode-btn" data-mode="download" title="影像下载（拼接 GeoTIFF）">
+          <svg viewBox="0 0 24 24"><path d="M12 3v12" /><path d="m7 10 5 5 5-5" /><path d="M4 17v3h16v-3" /></svg>
+          <span>下载</span>
+        </button>
+      </nav>
+
+      <aside id="panel">
+        <div class="panel-top">
+          <header class="panel-header">
+            <h1>影像时光机</h1>
+            <p class="sub">Esri World Imagery Wayback · <span id="release-count">--</span> 个历史版本</p>
+          </header>
+          <div class="filter-row">
+            <label class="toggle">
+              <input type="checkbox" id="local-only" checked />
+              <span class="track"><span class="thumb"></span></span>
+              <span class="toggle-text">仅显示当前区域有变化的版本</span>
+            </label>
+            <div id="local-status" class="status"></div>
+          </div>
+        </div>
+
+        <div class="panel-body">
+        <section id="panel-explore" class="mode-panel">
+          <div class="panel-scroll">
+          <div class="card">
+            <div class="card-label">当前显示版本</div>
+            <div id="explore-current" class="card-value">--</div>
+            <div id="explore-source" class="hint" hidden></div>
+            <div class="btn-row">
+              <button id="explore-older" class="btn">◀ 更早</button>
+              <button id="explore-newer" class="btn">更新 ▶</button>
+            </div>
+          </div>
+          <div class="card card-tight">
+            <div class="card-label">发布时间轴</div>
+            <div id="timeline" class="timeline" title="每条竖线是一期发布；亮色表示在当前位置有变化"></div>
+          </div>
+          <div class="seg" id="explore-view">
+            <button class="active" data-view="releases">按发布版本</button>
+            <button data-view="captures">按拍摄日期</button>
+          </div>
+          <details class="hint-fold">
+            <summary>使用提示</summary>
+            <p class="hint">鼠标停在列表或时间轴上可预览，点击切换。点击地图查看拍摄日期、来源与分辨率。键盘 ← → 切换版本。按住鼠标右键拖动（触屏双指扭转）可旋转地图，用地图左上角的指北控件调整角度或复位正北。</p>
+          </details>
+          <div class="list-block">
+            <div id="release-list" class="list"></div>
+            <div id="capture-list" class="list" hidden></div>
+          </div>
+          </div>
+        </section>
+
+        <section id="panel-region" class="mode-panel" hidden>
+          <div class="panel-scroll">
+          <div class="card">
+            <div class="card-label">框选区域（底图为最新发布版本）</div>
+            <div class="seg seg-compact" id="region-ratio">
+              <button class="active" data-ratio="9:16">9:16</button>
+              <button data-ratio="16:9">16:9</button>
+              <button data-ratio="1:1">1:1</button>
+            </div>
+            <div class="btn-row">
+              <button id="region-draw" class="btn">▭ 在地图上框选区域</button>
+              <button id="region-clear" class="btn" type="button" hidden>✕ 取消选择</button>
+            </div>
+            <div id="region-info" class="status"></div>
+            <p class="hint">也可以直接点击框外的某块拍摄范围，自动按比例框住它。框选后拖动框内部可移动，拖动四个角可按比例缩放，松手后重新分析。旋转视角下同样可框选和调整，导出范围始终按正北对齐的矩形计算。</p>
+            <div class="project-row">
+              <select id="project-select" title="已保存的项目"></select>
+              <button id="project-open" class="btn" type="button">打开</button>
+              <button id="project-save" class="btn" type="button">保存</button>
+              <button id="project-delete" class="btn icon" type="button" title="删除所选项目">✕</button>
+            </div>
+          </div>
+          <div class="list-block">
+            <div class="list-head"><span>框内真正换过瓦片的影像（可取消勾选）</span></div>
+            <div id="region-list" class="list"></div>
+          </div>
+          <details class="card card-fold">
+            <summary class="card-label">视频设置</summary>
+            <div class="seg" id="region-kind">
+              <button class="active" data-kind="sequence">延时序列</button>
+              <button data-kind="compare">前后对比</button>
+            </div>
+            <div class="seg" id="region-res">
+              <button data-res="720">720p</button>
+              <button class="active" data-res="1080">1080p</button>
+            </div>
+            <label class="field range">
+              <span>每帧停留 <strong id="region-hold-label">1.5 s</strong></span>
+              <input type="range" id="region-hold" min="500" max="4000" step="100" value="1500" />
+            </label>
+            <label class="field range">
+              <span>过渡 <strong id="region-fade-label">0.8 s</strong></span>
+              <input type="range" id="region-fade" min="0" max="2000" step="100" value="800" />
+            </label>
+            <label class="field range">
+              <span>首尾加停 <strong id="region-endhold-label">1.0 s</strong></span>
+              <input type="range" id="region-endhold" min="0" max="4000" step="100" value="1000" />
+            </label>
+            <label class="field">
+              <span>过渡效果</span>
+              <select id="region-transition">
+                <option value="crossfade" selected>叠化</option>
+                <option value="fade">渐隐渐显</option>
+                <option value="pageFlip">翻页</option>
+                <option value="slide">滑入</option>
+                <option value="wipe">擦除</option>
+                <option value="zoom">缩放</option>
+              </select>
+            </label>
+            <div class="check-grid">
+              <label class="check"><input type="checkbox" id="region-kenburns" /> 缓慢推镜</label>
+              <label class="check"><input type="checkbox" id="region-compass" /> 指北针和比例尺</label>
+            </div>
+            <p class="hint">前后对比只用勾选的第一帧和最后一帧，不使用停留、过渡和推镜设置。</p>
+          </details>
+          <details class="card card-fold" id="region-margins-card">
+            <summary class="card-label">安全边距（防止被平台按钮遮挡）</summary>
+            <label class="field range"><span>上边距 <strong data-for="margin-top">48</strong></span><input type="range" id="margin-top" min="0" max="900" step="2" value="48" /></label>
+            <label class="field range"><span>下边距 <strong data-for="margin-bottom">24</strong></span><input type="range" id="margin-bottom" min="0" max="900" step="2" value="24" /></label>
+            <label class="field range"><span>左边距 <strong data-for="margin-left">24</strong></span><input type="range" id="margin-left" min="0" max="600" step="2" value="24" /></label>
+            <label class="field range"><span>右边距 <strong data-for="margin-right">24</strong></span><input type="range" id="margin-right" min="0" max="600" step="2" value="24" /></label>
+            <div class="btn-row">
+              <button type="button" class="btn" id="margin-preset-default">默认</button>
+              <button type="button" class="btn" id="margin-preset-short">竖屏短视频</button>
+            </div>
+            <label class="check title-enable"><input type="checkbox" id="margin-guide" checked /> 预览时显示安全区参考线，可在画面上拖动调整（导出视频不显示）</label>
+            <p class="hint">单位是像素，按 1080 宽的画面计算，720p 会自动等比缩小。标题、拍摄日期、进度条、指北针、比例尺、片头片尾文字和数据来源都会放在边距以内。抖音、快手等竖屏平台右侧有点赞评论按钮、底部有文案，可先用「竖屏短视频」预设，再对照预览微调。</p>
+          </details>
+          <details class="card card-fold" id="region-date-card">
+            <summary class="card-label">拍摄日期样式</summary>
+            <div class="style-row">
+              <label class="field grow"><span>样式</span><select id="date-layout"></select></label>
+              <label class="field grow"><span>日期格式</span><select id="date-format"></select></label>
+            </div>
+            <label class="field"><span>标签文字（留空不显示）</span><input type="text" id="date-label" value="拍摄日期" maxlength="20" /></label>
+            <div class="style-row">
+              <label class="field grow"><span>颜色</span><input type="color" id="date-color" value="#ffffff" /></label>
+              <label class="field grow"><span>字号 <strong data-for="date-size">64</strong></span><input type="range" id="date-size" min="36" max="120" value="64" /></label>
+            </div>
+            <div class="style-row">
+              <label class="field grow"><span>字体</span><select id="date-font" class="font-select"></select></label>
+              <label class="field grow"><span>日期艺术字</span><select id="date-effect"></select></label>
+            </div>
+            <p class="hint">颜色、字体和艺术字用于深色卡片、毛玻璃、强调条、胶囊、无底大字；日历牌、印章、数码屏使用各自固定的配色。制作者显示在日期下方。</p>
+          </details>
+          <details class="card card-fold" id="region-cards-card">
+            <summary class="card-label">片头片尾</summary>
+            <details class="title-block" open>
+              <summary>片头</summary>
+              <label class="check title-enable"><input type="checkbox" id="region-intro" /> 显示片头</label>
+              <label class="field"><span>内容（一行一句，留空用默认内容）</span><textarea id="card-intro-text" rows="4"></textarea></label>
+              <div class="style-row">
+                <label class="field grow"><span>颜色</span><input type="color" id="card-intro-color" value="#ffffff" /></label>
+                <label class="field grow"><span>首行字号 <strong data-for="card-intro-size">64</strong></span><input type="range" id="card-intro-size" min="16" max="160" value="64" /></label>
+              </div>
+              <label class="field"><span>快速模板（一键套用字体、效果和颜色）</span><select id="card-intro-template" class="font-select"></select></label>
+              <div class="style-row">
+                <label class="field grow"><span>字体</span><select id="card-intro-font" class="font-select"></select></label>
+                <label class="field grow"><span>首行艺术字</span><select id="card-intro-effect" class="effect-select"></select></label>
+              </div>
+              <label class="field range">
+                <span>遮罩 <strong id="card-intro-dim-label">80%</strong></span>
+                <input type="range" id="card-intro-dim" min="0" max="100" step="5" value="80" />
+              </label>
+              <label class="field range">
+                <span>时长 <strong id="card-intro-ms-label">2.5 s</strong></span>
+                <input type="range" id="card-intro-ms" min="1000" max="6000" step="500" value="2500" />
+              </label>
+            </details>
+            <details class="title-block">
+              <summary>片尾</summary>
+              <label class="check title-enable"><input type="checkbox" id="region-outro" /> 显示片尾</label>
+              <label class="field"><span>内容（一行一句，留空用默认内容）</span><textarea id="card-outro-text" rows="4"></textarea></label>
+              <div class="style-row">
+                <label class="field grow"><span>颜色</span><input type="color" id="card-outro-color" value="#ffffff" /></label>
+                <label class="field grow"><span>首行字号 <strong data-for="card-outro-size">48</strong></span><input type="range" id="card-outro-size" min="16" max="160" value="48" /></label>
+              </div>
+              <label class="field"><span>快速模板（一键套用字体、效果和颜色）</span><select id="card-outro-template" class="font-select"></select></label>
+              <div class="style-row">
+                <label class="field grow"><span>字体</span><select id="card-outro-font" class="font-select"></select></label>
+                <label class="field grow"><span>首行艺术字</span><select id="card-outro-effect" class="effect-select"></select></label>
+              </div>
+              <label class="field range">
+                <span>遮罩 <strong id="card-outro-dim-label">80%</strong></span>
+                <input type="range" id="card-outro-dim" min="0" max="100" step="5" value="80" />
+              </label>
+              <label class="field range">
+                <span>时长 <strong id="card-outro-ms-label">2.5 s</strong></span>
+                <input type="range" id="card-outro-ms" min="1000" max="6000" step="500" value="2500" />
+              </label>
+            </details>
+            <p class="hint">可用占位符：{标题} {副标题} {起止日期} {起始日期} {结束日期} {期数} {制作者}。一行里的占位符都为空时，这一行不显示。第一行加粗并使用所选艺术字效果，其余行按首行字号的 55% 以普通样式显示。文字和样式在预览时可实时修改，时长从下一遍循环开始生效。</p>
+          </details>
+          <details class="card card-fold" id="region-text-card">
+            <summary class="card-label">画面文字（标题 / 制作者）</summary>
+            <label class="field"><span>制作者（填写后显示在拍摄日期下方）</span><input type="text" id="video-author" placeholder="留空则不显示" maxlength="40" /></label>
+            <details class="title-block">
+              <summary>主标题</summary>
+              <label class="check title-enable"><input type="checkbox" id="title-main-on" /> 显示主标题</label>
+              <label class="field"><span>文字</span><input type="text" id="title-main-text" placeholder="例如：雄安新区建设进展" maxlength="80" /></label>
+              <div class="style-row">
+                <label class="field grow"><span>颜色</span><input type="color" id="title-main-color" value="#ffffff" /></label>
+                <label class="field grow"><span>字号 <strong data-for="title-main-size">48</strong></span><input type="range" id="title-main-size" min="12" max="160" value="48" /></label>
+              </div>
+              <label class="field"><span>快速模板（一键套用字体、效果和颜色）</span><select id="title-main-template" class="font-select"></select></label>
+              <div class="style-row">
+                <label class="field grow"><span>字体</span><select id="title-main-font" class="font-select"></select></label>
+                <label class="field grow"><span>艺术字效果</span><select id="title-main-effect" class="effect-select"></select></label>
+              </div>
+            </details>
+            <details class="title-block">
+              <summary>副标题</summary>
+              <label class="check title-enable"><input type="checkbox" id="title-sub-on" /> 显示副标题</label>
+              <label class="field"><span>文字</span><input type="text" id="title-sub-text" placeholder="例如：卫星影像时序" maxlength="120" /></label>
+              <div class="style-row">
+                <label class="field grow"><span>颜色</span><input type="color" id="title-sub-color" value="#cccccc" /></label>
+                <label class="field grow"><span>字号 <strong data-for="title-sub-size">28</strong></span><input type="range" id="title-sub-size" min="10" max="100" value="28" /></label>
+              </div>
+              <label class="field"><span>快速模板（一键套用字体、效果和颜色）</span><select id="title-sub-template" class="font-select"></select></label>
+              <div class="style-row">
+                <label class="field grow"><span>字体</span><select id="title-sub-font" class="font-select"></select></label>
+                <label class="field grow"><span>艺术字效果</span><select id="title-sub-effect" class="effect-select"></select></label>
+              </div>
+            </details>
+            <p class="hint">主副标题在画面上方居中；拍摄日期在时间轴上方居中。预览或导出时可实时修改主副标题和制作者。</p>
+          </details>
+          </div>
+          <div class="panel-footer">
+            <div class="btn-row">
+              <button id="region-preview" class="btn">▶ 预览</button>
+              <button id="region-export" class="btn primary">⤓ 导出视频</button>
+            </div>
+            <div id="region-status" class="status"></div>
+          </div>
+        </section>
+
+        <section id="panel-download" class="mode-panel" hidden>
+          <div class="panel-scroll">
+          <div class="card">
+            <div class="card-label">下载范围（底图为最新发布版本）</div>
+            <div class="btn-row">
+              <button id="dl-draw" class="btn">▭ 在地图上框选范围</button>
+              <button id="dl-clear" class="btn" type="button" hidden>✕ 取消选择</button>
+            </div>
+            <div id="dl-info" class="status"></div>
+            <p class="hint">长宽比不限。框选后拖动框内部可移动，拖动四个角可调整大小。旋转视角下同样可框选和调整，GeoTIFF 始终按正北对齐的范围导出。</p>
+          </div>
+          <div class="card">
+            <div class="card-label">影像版本</div>
+            <select id="dl-release"></select>
+            <div id="dl-analysis" class="status"></div>
+            <p class="hint">选择后地图会切换到该版本，下载的就是地图上看到的影像。</p>
+          </div>
+          <div class="card">
+            <div class="card-label">分辨率</div>
+            <label class="field range">
+              <span>级别 <strong id="dl-level-label">17</strong></span>
+              <input type="range" id="dl-level" min="1" max="21" value="17" />
+            </label>
+            <div id="dl-estimate" class="status"></div>
+            <p class="hint">级别越高越清晰，像素数约按 4 倍增长。上限 1 亿像素。输出为 EPSG:3857（Web 墨卡托）坐标的 GeoTIFF，可直接在 QGIS、ArcGIS 中打开。</p>
+          </div>
+          </div>
+          <div class="panel-footer">
+            <button id="dl-start" class="btn wide primary" disabled>⤓ 下载 GeoTIFF</button>
+            <div id="dl-status" class="status"></div>
+          </div>
+        </section>
+
+        <section id="panel-swipe" class="mode-panel" hidden>
+          <div class="panel-scroll">
+          <div class="card swipe-card">
+            <label class="field">
+              <span id="swipe-leading-label">左侧影像</span>
+              <select id="swipe-leading"></select>
+            </label>
+            <button id="swipe-exchange" class="btn swap-btn" type="button" title="交换两侧">⇅</button>
+            <label class="field">
+              <span id="swipe-trailing-label">右侧影像</span>
+              <select id="swipe-trailing"></select>
+            </label>
+          </div>
+          <div class="card">
+            <div class="card-label">分隔方向</div>
+            <div class="seg" id="swipe-direction">
+              <button class="active" data-dir="horizontal">左右</button>
+              <button data-dir="vertical">上下</button>
+            </div>
+          </div>
+          <p class="hint">拖动地图上的分隔条进行对比。点击地图查看所点一侧影像的元数据。</p>
+          </div>
+        </section>
+
+        <section id="panel-animate" class="mode-panel" hidden>
+          <div class="panel-scroll">
+          <div class="card">
+            <div class="player">
+              <button id="anim-prev" class="btn icon" title="上一帧">⏮</button>
+              <button id="anim-play" class="btn icon primary" title="播放 / 暂停（空格）">▶</button>
+              <button id="anim-next" class="btn icon" title="下一帧">⏭</button>
+              <label class="check"><input type="checkbox" id="anim-loop" checked /> 循环</label>
+            </div>
+            <label class="field range">
+              <span>每帧 <strong id="anim-speed-label">1.0 s</strong></span>
+              <input type="range" id="anim-speed" min="200" max="3000" step="100" value="1000" />
+            </label>
+            <div id="anim-progress" class="status"></div>
+          </div>
+          <div class="list-block">
+            <div class="list-head">
+              <span>帧列表（取消勾选可跳过）</span>
+              <span>
+                <button id="anim-all" class="link">全选</button>
+                <button id="anim-none" class="link">全不选</button>
+              </span>
+            </div>
+            <div id="frame-list" class="list"></div>
+          </div>
+          </div>
+          <div class="panel-footer">
+            <button id="anim-export" class="btn wide primary">⤓ 导出动画视频</button>
+          </div>
+        </section>
+        </div>
+      </aside>
+
+      <main id="map-wrap">
+        <div id="viewDiv"></div>
+        <div id="badge" class="badge" hidden></div>
+        <div id="swipe-badge-a" class="badge side a" hidden></div>
+        <div id="swipe-badge-b" class="badge side b" hidden></div>
+        <div id="region-preview-overlay" class="preview-overlay" hidden>
+          <div class="preview-stage">
+            <canvas id="region-canvas"></canvas>
+            <button id="region-preview-close" class="btn">关闭预览</button>
+          </div>
+          <aside id="preview-editor" class="preview-editor" aria-label="预览时编辑画面文字">
+            <p class="hint">预览循环播放，修改下面的文字和样式会立刻显示在画面上。勾选「显示安全区参考线」后，可以直接在画面上拖动黄色虚线的四条边调整边距。</p>
+          </aside>
+        </div>
+        <div class="map-dock">
+          <div id="fp-legend" class="legend" hidden></div>
+          <div class="dock-right">
+            <div id="yu-legend" class="legend yu-legend" hidden>
+              <div class="legend-head">年度更新 · 最近 <span id="yu-years-label">5</span> 年 <span id="yu-span" class="yu-span"></span></div>
+              <input type="range" id="yu-years" min="2" max="10" value="5" title="统计最近几年" />
+              <div id="yu-status" class="legend-sum"></div>
+              <div id="yu-rows"></div>
+              <div class="legend-more">查询这几年里视野内每一期换过影像的发布，统计每个地方有几年拍到了新影像。</div>
+            </div>
+            <div class="map-toggles">
+              <label><input type="checkbox" id="fp-toggle" checked /> 拍摄范围</label>
+              <label><input type="checkbox" id="ref-toggle" checked /> 地名标注</label>
+              <label><input type="checkbox" id="yu-toggle" /> 年度更新</label>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+  </body>
+</html>
