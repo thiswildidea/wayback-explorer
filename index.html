@@ -7,7 +7,7 @@
     <link rel="stylesheet" href="https://js.arcgis.com/4.34/esri/themes/dark/main.css" />
     <link rel="stylesheet" href="style.css?v=7" />
     <script src="https://js.arcgis.com/4.34/"></script>
-    <script type="module" src="app.js?v=20"></script>
+    <script type="module" src="app.js?v=21"></script>
   </head>
   <body>
     <div id="app">
@@ -169,7 +169,10 @@
               <label class="field grow"><span>样式</span><select id="date-layout"></select></label>
               <label class="field grow"><span>日期格式</span><select id="date-format"></select></label>
             </div>
-            <label class="field"><span>标签文字（留空不显示）</span><input type="text" id="date-label" value="拍摄日期" maxlength="20" /></label>
+            <div class="style-row">
+              <label class="field grow"><span>屏幕位置</span><select id="date-pos"></select></label>
+              <label class="field grow"><span>标签文字</span><input type="text" id="date-label" value="拍摄日期" maxlength="20" /></label>
+            </div>
             <div class="style-row">
               <label class="field grow"><span>颜色</span><input type="color" id="date-color" value="#ffffff" /></label>
               <label class="field grow"><span>字号 <strong data-for="date-size">64</strong></span><input type="range" id="date-size" min="36" max="120" value="64" /></label>
@@ -178,7 +181,7 @@
               <label class="field grow"><span>字体</span><select id="date-font" class="font-select"></select></label>
               <label class="field grow"><span>日期艺术字</span><select id="date-effect"></select></label>
             </div>
-            <p class="hint">颜色、字体和艺术字用于深色卡片、毛玻璃、强调条、胶囊、无底大字；日历牌、印章、数码屏使用各自固定的配色。制作者显示在日期下方。</p>
+            <p class="hint">颜色、字体和艺术字用于深色卡片、毛玻璃、强调条、胶囊、无底大字；日历牌、印章、数码屏使用各自固定的配色。屏幕位置可选左上、上中、右上、左下、下中、右下，默认下中（时间轴上方）；选上方时注意避开主副标题和指北针。制作者显示在日期下方。</p>
           </details>
           <details class="card card-fold" id="region-cards-card">
             <summary class="card-label">片头片尾</summary>
@@ -259,7 +262,7 @@
                 <label class="field grow"><span>艺术字效果</span><select id="title-sub-effect" class="effect-select"></select></label>
               </div>
             </details>
-            <p class="hint">主副标题在画面上方居中；拍摄日期在时间轴上方居中。预览或导出时可实时修改主副标题和制作者。</p>
+            <p class="hint">主副标题在画面上方居中；拍摄日期的屏幕位置可在「拍摄日期样式」里设置，默认在时间轴上方居中。预览或导出时可实时修改主副标题和制作者。</p>
           </details>
           </div>
           <div class="panel-footer">
