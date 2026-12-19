@@ -150,6 +150,7 @@ export function createDownloadMode({ view, layer, sdk, analyzer, getReleases, sh
 
   function editedExtent(edit, x, y) {
     const p = view.toMap({ x, y });
+    if (!p) return null;
     if (edit.kind === "move") {
       const dx = p.x - edit.origin.x;
       const dy = p.y - edit.origin.y;
@@ -180,7 +181,10 @@ export function createDownloadMode({ view, layer, sdk, analyzer, getReleases, sh
     if (s.drawing) {
       event.stopPropagation();
       if (event.action === "start") return;
-      const extent = extentOf(view.toMap(event.origin), view.toMap({ x: event.x, y: event.y }));
+      const from = view.toMap(event.origin);
+      const to = view.toMap({ x: event.x, y: event.y });
+      if (!from || !to) return;
+      const extent = extentOf(from, to);
       drawExtent(extent);
       if (event.action !== "end") return;
       if (Math.abs(event.x - event.origin.x) < MIN_DRAW_PX || Math.abs(event.y - event.origin.y) < MIN_DRAW_PX) {
@@ -194,17 +198,24 @@ export function createDownloadMode({ view, layer, sdk, analyzer, getReleases, sh
     if (event.action === "start") {
       const at = pressedAt ?? event.origin;
       const hit = frameHit(at.x, at.y);
-      if (!hit) return;
-      edit = { ...hit, start: s.extent.clone(), origin: view.toMap(at), current: s.extent };
+      const origin = hit ? view.toMap(at) : null;
+      if (!origin) return;
+      edit = { ...hit, start: s.extent.clone(), origin, current: s.extent };
     }
     if (!edit) return;
     event.stopPropagation();
-    edit.current = editedExtent(edit, event.x, event.y);
-    drawExtent(edit.current);
-    if (event.action !== "end") return;
-    const done = edit;
-    edit = null;
-    useExtent(done.current);
+    if (event.action === "end") {
+      const done = edit;
+      edit = null;
+      const next = editedExtent(done, event.x, event.y);
+      if (next) useExtent(next);
+      else drawExtent(s.extent);
+      return;
+    }
+    const next = editedExtent(edit, event.x, event.y);
+    if (!next) return;
+    edit.current = next;
+    drawExtent(next);
   });
 
   view.on("pointer-move", (event) => {

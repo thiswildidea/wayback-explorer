@@ -5,9 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>影像时光机 · Wayback Explorer</title>
     <link rel="stylesheet" href="https://js.arcgis.com/4.34/esri/themes/dark/main.css" />
-    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="style.css?v=7" />
     <script src="https://js.arcgis.com/4.34/"></script>
-    <script type="module" src="app.js"></script>
+    <script type="module" src="app.js?v=20"></script>
   </head>
   <body>
     <div id="app">
@@ -31,6 +31,10 @@
         <button class="mode-btn" data-mode="download" title="影像下载（拼接 GeoTIFF）">
           <svg viewBox="0 0 24 24"><path d="M12 3v12" /><path d="m7 10 5 5 5-5" /><path d="M4 17v3h16v-3" /></svg>
           <span>下载</span>
+        </button>
+        <button id="toggle-3d" class="mode-btn view-toggle" type="button" title="切换到三维模式（加载 ArcGIS Online 地形）" aria-pressed="false">
+          <svg viewBox="0 0 24 24"><path d="M12 2 3 7v10l9 5 9-5V7l-9-5Z" /><path d="m3 7 9 5 9-5" /><path d="M12 12v10" /></svg>
+          <span id="toggle-3d-label">3D</span>
         </button>
       </nav>
 
@@ -72,7 +76,7 @@
           </div>
           <details class="hint-fold">
             <summary>使用提示</summary>
-            <p class="hint">鼠标停在列表或时间轴上可预览，点击切换。点击地图查看拍摄日期、来源与分辨率。键盘 ← → 切换版本。按住鼠标右键拖动（触屏双指扭转）可旋转地图，用地图左上角的指北控件调整角度或复位正北。</p>
+            <p class="hint">鼠标停在列表或时间轴上可预览，点击切换。点击地图查看拍摄日期、来源与分辨率。键盘 ← → 切换版本。按住鼠标右键拖动（触屏双指扭转）可旋转地图，用地图左上角的指北控件调整角度或复位正北。左侧栏底部 3D 按钮可一键切换到三维模式（同时加载 ArcGIS Online 地形），三维下右键拖动可旋转和倾斜视角。</p>
           </details>
           <div class="list-block">
             <div id="release-list" class="list"></div>
@@ -95,7 +99,7 @@
               <button id="region-clear" class="btn" type="button" hidden>✕ 取消选择</button>
             </div>
             <div id="region-info" class="status"></div>
-            <p class="hint">也可以直接点击框外的某块拍摄范围，自动按比例框住它。框选后拖动框内部可移动，拖动四个角可按比例缩放，松手后重新分析。旋转视角下同样可框选和调整，导出范围始终按正北对齐的矩形计算。</p>
+            <p class="hint">也可以直接点击框外的某块拍摄范围，自动按比例框住它。框选后拖动框内部可移动，拖动四个角可按比例缩放，松手后重新分析。地图旋转后框选框仍按屏幕方向对齐（选 9:16 就是屏幕上的竖框），导出的视频保持相同的旋转朝向，指北针随朝向旋转。三维模式下同样可以直接拉框：按 9:16 / 16:9 / 1:1 在倾斜的三维视图上框选，数据分析和预览、导出视频都保持三维视角（逐帧渲染，速度比二维慢，可随时取消）。</p>
             <div class="project-row">
               <select id="project-select" title="已保存的项目"></select>
               <button id="project-open" class="btn" type="button">打开</button>
@@ -157,7 +161,7 @@
               <button type="button" class="btn" id="margin-preset-short">竖屏短视频</button>
             </div>
             <label class="check title-enable"><input type="checkbox" id="margin-guide" checked /> 预览时显示安全区参考线，可在画面上拖动调整（导出视频不显示）</label>
-            <p class="hint">单位是像素，按 1080 宽的画面计算，720p 会自动等比缩小。标题、拍摄日期、进度条、指北针、比例尺、片头片尾文字和数据来源都会放在边距以内。抖音、快手等竖屏平台右侧有点赞评论按钮、底部有文案，可先用「竖屏短视频」预设，再对照预览微调。</p>
+            <p class="hint">单位是像素，按 1080 宽的画面计算，720p 会自动等比缩小。标题、拍摄日期、进度条、指北针、比例尺和片头片尾文字都会放在边距以内。抖音、快手等竖屏平台右侧有点赞评论按钮、底部有文案，可先用「竖屏短视频」预设，再对照预览微调。</p>
           </details>
           <details class="card card-fold" id="region-date-card">
             <summary class="card-label">拍摄日期样式</summary>
@@ -359,6 +363,12 @@
 
       <main id="map-wrap">
         <div id="viewDiv"></div>
+        <svg id="region-frame3d-mask" class="region-frame3d-mask" hidden aria-hidden="true"><path id="region-frame3d-mask-path" fill="rgba(0,0,0,0.42)" fill-rule="evenodd" d="" /></svg>
+        <div id="region-frame3d" class="region-frame3d" hidden aria-hidden="true">
+          <i class="corner nw"></i><i class="corner ne"></i><i class="corner se"></i><i class="corner sw"></i>
+        </div>
+        <div id="swipe3d" hidden><div id="swipe3d-leading"></div></div>
+        <div id="swipe3d-divider" hidden title="拖动分隔条对比影像"></div>
         <div id="badge" class="badge" hidden></div>
         <div id="swipe-badge-a" class="badge side a" hidden></div>
         <div id="swipe-badge-b" class="badge side b" hidden></div>
@@ -370,6 +380,13 @@
           <aside id="preview-editor" class="preview-editor" aria-label="预览时编辑画面文字">
             <p class="hint">预览循环播放，修改下面的文字和样式会立刻显示在画面上。勾选「显示安全区参考线」后，可以直接在画面上拖动黄色虚线的四条边调整边距。</p>
           </aside>
+        </div>
+        <div id="region-render-cover" class="render-cover" hidden>
+          <div class="box">
+            <div class="spinner"></div>
+            <div id="region-render-cover-text">正在渲染三维画面…</div>
+            <button id="region-render-cancel" class="btn" type="button">取消</button>
+          </div>
         </div>
         <div class="map-dock">
           <div id="fp-legend" class="legend" hidden></div>
@@ -385,6 +402,10 @@
               <label><input type="checkbox" id="fp-toggle" checked /> 拍摄范围</label>
               <label><input type="checkbox" id="ref-toggle" checked /> 地名标注</label>
               <label><input type="checkbox" id="yu-toggle" /> 年度更新</label>
+              <div class="terrain-exag" id="terrain-exag-row" hidden title="三维地形垂直夸张，拖动松开后应用（1× 为真实地形）">
+                <span>地形夸张 <strong id="terrain-exag-label">1×</strong></span>
+                <input type="range" id="terrain-exag" min="1" max="8" step="0.5" value="1" aria-label="地形夸张倍数" />
+              </div>
             </div>
           </div>
         </div>

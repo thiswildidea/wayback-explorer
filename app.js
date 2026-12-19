@@ -9,10 +9,13 @@ const loadModules = (names) => new Promise((resolve) => window.require(names, (.
 const [
   EsriMap,
   MapView,
+  SceneView,
   WebTileLayer,
   TileLayer,
   FeatureLayer,
   GraphicsLayer,
+  ElevationLayer,
+  BaseElevationLayer,
   Graphic,
   Polygon,
   Point,
@@ -25,16 +28,20 @@ const [
   differenceOperator,
   Swipe,
   DirectionalPad,
+  Compass,
   Search,
   LocatorSearchSource,
   reactiveUtils,
 ] = await loadModules([
   "esri/Map",
   "esri/views/MapView",
+  "esri/views/SceneView",
   "esri/layers/WebTileLayer",
   "esri/layers/TileLayer",
   "esri/layers/FeatureLayer",
   "esri/layers/GraphicsLayer",
+  "esri/layers/ElevationLayer",
+  "esri/layers/BaseElevationLayer",
   "esri/Graphic",
   "esri/geometry/Polygon",
   "esri/geometry/Point",
@@ -47,6 +54,7 @@ const [
   "esri/geometry/operators/differenceOperator",
   "esri/widgets/Swipe",
   "esri/widgets/DirectionalPad",
+  "esri/widgets/Compass",
   "esri/widgets/Search",
   "esri/widgets/Search/LocatorSearchSource",
   "esri/core/reactiveUtils",
@@ -65,6 +73,13 @@ const cmpDesc = (a, b) => b.date.localeCompare(a.date) || b.releaseNum - a.relea
 
 const ATTRIBUTION = "Esri, Maxar, Earthstar Geographics, and the GIS User Community";
 const MODES = ["explore", "swipe", "animate", "region", "download"];
+const MAX_TERRAIN_EXAG = 8;
+function normalizeTerrainExag(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 1;
+  return Math.round(Math.min(MAX_TERRAIN_EXAG, Math.max(1, n)) * 2) / 2;
+}
+const formatTerrainExag = (value) => `${value % 1 === 0 ? value.toFixed(0) : value.toFixed(1)}×`;
 // Modes that draw their own frame on the latest release, with footprints and no centre-tile filter.
 const FRAME_MODES = ["region", "download"];
 
@@ -94,7 +109,7 @@ const state = {
   exploreView: "releases", // or "captures"
   captureResults: null, // per-release captures in the view, for the capture-date list
   active: null,
-  swipe: { leading: null, trailing: null, direction: "horizontal", widget: null },
+  swipe: { leading: null, trailing: null, direction: "horizontal", widget: null, pct: 50 },
   anim: {
     frames: [], // oldest first
     excluded: new Set(),
@@ -111,6 +126,7 @@ const state = {
 // ---------------------------------------------------------------- map
 
 const initial = readHash();
+let terrainExag = initial.terrainExag;
 
 const referenceLayer = new TileLayer({
   url: "https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer",
@@ -208,9 +224,48 @@ const overlayLayers = new Set([
   regionLayer,
   downloadLayer,
 ]);
+
+const TERRAIN_URL = "https://elevation3d.arcgis.com/arcgis/rest/services/WorldElevation3D/Terrain3D/ImageServer";
+const REFERENCE_URL = "https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer";
+const viewContainer = $("viewDiv");
+
+// SceneView has no built-in vertical exaggeration: wrap the ArcGIS Online elevation layer and
+// multiply its elevation samples by the chosen factor. Every 3D view and 3D video frame uses it.
+const ExaggeratedElevationLayer = BaseElevationLayer.createSubclass({
+  properties: { exaggeration: 1 },
+  load() {
+    this._elevation = new ElevationLayer({ url: TERRAIN_URL });
+    this.addResolvingPromise(
+      this._elevation.load().then(() => {
+        this.tileInfo = this._elevation.tileInfo;
+        this.spatialReference = this._elevation.spatialReference;
+        this.fullExtent = this._elevation.fullExtent;
+      }),
+    );
+    return this;
+  },
+  fetchTile(level, row, col, options) {
+    return this._elevation.fetchTile(level, row, col, options).then((data) => {
+      const factor = Number(this.exaggeration) || 1;
+      if (factor !== 1) {
+        const values = data.values;
+        for (let i = 0; i < values.length; i++) values[i] *= factor;
+      }
+      return data;
+    });
+  },
+});
+
+function createTerrainLayer() {
+  return new ExaggeratedElevationLayer({ exaggeration: terrainExag, title: "ArcGIS Online 地形" });
+}
+
 const map = new EsriMap({ layers: [...overlayLayers] });
-const view = new MapView({
-  container: "viewDiv",
+// ArcGIS Online World Elevation (Terrain 3D) is used by SceneView; MapView ignores map.ground.
+map.ground.layers.add(createTerrainLayer());
+
+const mapView = new MapView({
+  container: viewContainer,
   map,
   spatialReference: { wkid: 3857 },
   center: initial.center ?? [115.955, 39.03],
@@ -223,9 +278,56 @@ const view = new MapView({
   ui: { components: ["zoom", "attribution"] },
 });
 
+const sceneView = new SceneView({
+  container: null,
+  map,
+  spatialReference: { wkid: 3857 },
+  center: initial.center ?? [115.955, 39.03],
+  zoom: initial.zoom ?? 14,
+  background: { color: "#0e1319" },
+  popup: { dockEnabled: false },
+  popupEnabled: false,
+  ui: { components: ["zoom", "attribution"] },
+});
+
+let activeView = mapView;
+let is3D = false;
+
+// Mode modules keep using this façade while MapView (2D) and SceneView (3D) are swapped in the same node.
+const view = {
+  get container() { return activeView.container; },
+  get spatialReference() { return activeView.spatialReference; },
+  get extent() { return activeView.extent; },
+  get center() { return activeView.center; },
+  set center(value) { activeView.center = value; },
+  get zoom() { return activeView.zoom; },
+  get resolution() { return activeView.resolution; },
+  get rotation() {
+    if (!is3D) return activeView.rotation;
+    const rot = activeView.viewpoint?.rotation ?? 0;
+    return ((rot % 360) + 360) % 360;
+  },
+  get width() { return activeView.width; },
+  get height() { return activeView.height; },
+  get popup() { return activeView.popup; },
+  get updating() { return activeView.updating; },
+  toMap(screenPoint) { return activeView.toMap(screenPoint); },
+  toScreen(mapPoint) { return activeView.toScreen(mapPoint); },
+  goTo(target, options) { return activeView.goTo(target, options); },
+  takeScreenshot(options) { return activeView.takeScreenshot(options); },
+  when(onFulfilled, onRejected) { return activeView.when(onFulfilled, onRejected); },
+  whenLayerView(layer) { return activeView.whenLayerView(layer); },
+  hitTest(target, options) { return activeView.hitTest(target, options); },
+  openPopup(options) { return activeView.openPopup(options); },
+  on(type, ...args) {
+    const handles = [mapView, sceneView].map((v) => v.on(type, ...args));
+    return { remove: () => handles.forEach((handle) => handle.remove()) };
+  },
+};
+
 // geocode-api.arcgis.com (the widget's default) needs an API key; the classic endpoint allows anonymous search.
 const search = new Search({
-  view,
+  view: activeView,
   includeDefaultSources: false,
   popupEnabled: false,
   resultGraphicEnabled: false,
@@ -241,15 +343,23 @@ const search = new Search({
     }),
   ],
 });
-view.ui.add(search, { position: "top-right", index: 0 });
 
-// Right-click drag (or a two-finger twist) rotates the map. This compass-style control makes the
-// rotation discoverable and gives a one-click reset to north.
+function mountSearch() {
+  for (const v of [mapView, sceneView]) v.ui.remove(search);
+  search.view = activeView;
+  activeView.ui.add(search, { position: "top-right", index: 0 });
+}
+mountSearch();
+
+// 2D rotation uses the DirectionalPad (compass + slider + reset). DirectionalPad does not support 3D,
+// so SceneView gets a Compass instead; right-drag / touch navigation tilts and rotates the scene.
 const rotationPad = new DirectionalPad({
-  view,
+  view: mapView,
   visibleElements: { directionalButtons: false, rotationSlider: true, rotationResetButton: true },
 });
-view.ui.add(rotationPad, { position: "top-left", index: 1 });
+mapView.ui.add(rotationPad, { position: "top-left", index: 1 });
+const compass = new Compass({ view: sceneView });
+sceneView.ui.add(compass, { position: "top-left", index: 1 });
 
 const layerCache = new Map();
 
@@ -448,7 +558,7 @@ $("timeline").addEventListener("click", (event) => {
 
 // ---------------------------------------------------------------- capture-date list
 
-const analyzer = createRegionAnalyzer({ Polygon, clipOperator, areaOperator });
+const analyzer = createRegionAnalyzer({ Polygon, clipOperator, areaOperator, intersectionOperator });
 let captureAbort = null;
 
 function listMessage(container, text, kind = "") {
@@ -657,28 +767,132 @@ function renderSwipeSelects() {
   }
 }
 
+const swipe3d = { view: null, map: null, watchHandle: null, showToken: 0 };
+
+function swipe3dImageryLayer(release) {
+  const key = `swipe3d:${release.releaseNum}`;
+  let layer = layerCache.get(key);
+  if (!layer) {
+    layer = new WebTileLayer({ urlTemplate: release.url, title: release.date, copyright: ATTRIBUTION });
+    layerCache.set(key, layer);
+  }
+  return layer;
+}
+
+function setSwipe3DClip() {
+  const pct = Math.max(1, Math.min(99, state.swipe.pct));
+  const vertical = state.swipe.direction === "vertical";
+  $("swipe3d").style.clipPath = vertical ? `inset(0 0 ${100 - pct}% 0)` : `inset(0 ${100 - pct}% 0 0)`;
+  const divider = $("swipe3d-divider");
+  divider.classList.toggle("vertical", vertical);
+  divider.style.left = vertical ? "0" : `${pct}%`;
+  divider.style.top = vertical ? `${pct}%` : "0";
+}
+
+function watchSwipe3DCamera() {
+  swipe3d.watchHandle?.remove();
+  const target = swipe3d.view;
+  if (!target) return;
+  swipe3d.watchHandle = reactiveUtils.watch(
+    () => sceneView.camera,
+    (camera) => {
+      if (!camera || swipe3d.view !== target || !target.ready) return;
+      target.camera = camera.clone();
+    },
+  );
+  if (sceneView.camera) target.camera = sceneView.camera.clone();
+}
+
+async function ensureSwipe3DView() {
+  if (swipe3d.view) return swipe3d.view;
+  const map3d = new EsriMap({ layers: [] });
+  map3d.ground.layers.add(createTerrainLayer());
+  const reference = new TileLayer({ url: REFERENCE_URL, visible: $("ref-toggle").checked });
+  map3d.layers.add(reference);
+  const v = new SceneView({
+    container: "swipe3d-leading",
+    map: map3d,
+    spatialReference: { wkid: 3857 },
+    background: { color: "#0e1319" },
+    popupEnabled: false,
+    ui: { components: [] },
+  });
+  swipe3d.view = v;
+  swipe3d.map = map3d;
+  swipe3d.reference = reference;
+  await v.when();
+  if (swipe3d.view !== v) return null;
+  watchSwipe3DCamera();
+  return v;
+}
+
+function setSwipe3DLeading(release) {
+  const v = swipe3d.view;
+  if (!v) return;
+  const layer = swipe3dImageryLayer(release);
+  for (const l of v.map.layers.toArray()) {
+    if (l !== swipe3d.reference && l !== layer) v.map.layers.remove(l);
+  }
+  if (v.map.layers.includes(layer)) v.map.layers.reorder(layer, 0);
+  else v.map.layers.add(layer, 0);
+}
+
+async function showSwipe3D() {
+  const s = state.swipe;
+  const token = ++swipe3d.showToken;
+  $("swipe3d").hidden = false;
+  $("swipe3d-divider").hidden = false;
+  setSwipe3DClip();
+  // Main scene shows the trailing image full-screen; a clipped second scene overlays the leading side.
+  setImagery([tileLayer(s.trailing, "b")]);
+  const v = await ensureSwipe3DView();
+  if (!v || token !== swipe3d.showToken || !is3D || state.mode !== "swipe") return;
+  setSwipe3DLeading(s.leading);
+  if (swipe3d.reference) swipe3d.reference.visible = $("ref-toggle").checked;
+  watchSwipe3DCamera();
+}
+
+function hideSwipe3D() {
+  swipe3d.showToken++;
+  swipe3d.watchHandle?.remove();
+  swipe3d.watchHandle = null;
+  $("swipe3d").hidden = true;
+  $("swipe3d-divider").hidden = true;
+}
+
 function showSwipe() {
   const s = state.swipe;
-  const a = tileLayer(s.leading, "a");
-  const b = tileLayer(s.trailing, "b");
-  setImagery([a, b]);
-
-  const leadingLayers = [a, footprints.a.layer, footprints.a.labels];
-  const trailingLayers = [b, footprints.b.layer, footprints.b.labels];
-  if (!s.widget) {
-    s.widget = new Swipe({ view, leadingLayers, trailingLayers, direction: s.direction, position: 50 });
-    view.ui.add(s.widget);
-  } else {
-    s.widget.leadingLayers = leadingLayers;
-    s.widget.trailingLayers = trailingLayers;
-    s.widget.direction = s.direction;
-  }
-
   const vertical = s.direction === "vertical";
   $("map-wrap").classList.toggle("vertical", vertical);
   $("swipe-leading-label").textContent = vertical ? "上方影像" : "左侧影像";
   $("swipe-trailing-label").textContent = vertical ? "下方影像" : "右侧影像";
   setSideBadges(s.leading.date, s.trailing.date);
+
+  if (is3D) {
+    destroySwipe();
+    showSwipe3D();
+  } else {
+    hideSwipe3D();
+    const a = tileLayer(s.leading, "a");
+    const b = tileLayer(s.trailing, "b");
+    setImagery([a, b]);
+    const leadingLayers = [a, footprints.a.layer, footprints.a.labels];
+    const trailingLayers = [b, footprints.b.layer, footprints.b.labels];
+    if (!s.widget) {
+      s.widget = new Swipe({ view: mapView, leadingLayers, trailingLayers, direction: s.direction, position: s.pct });
+      mapView.ui.add(s.widget);
+      reactiveUtils.watch(
+        () => s.widget?.position,
+        (pos) => {
+          if (typeof pos === "number" && s.widget) s.pct = pos;
+        },
+      );
+    } else {
+      s.widget.leadingLayers = leadingLayers;
+      s.widget.trailingLayers = trailingLayers;
+      s.widget.direction = s.direction;
+    }
+  }
   refreshFootprints();
   writeHash();
 }
@@ -686,7 +900,7 @@ function showSwipe() {
 function destroySwipe() {
   const s = state.swipe;
   if (!s.widget) return;
-  view.ui.remove(s.widget);
+  mapView.ui.remove(s.widget);
   s.widget.destroy();
   s.widget = null;
 }
@@ -932,8 +1146,11 @@ function setExportUi(busy) {
 
 // ---------------------------------------------------------------- capture footprints
 
+// Footprints and labels are baked into SceneView screenshots, so region 3D frame rendering turns them off.
+let region3DCapturing = false;
+
 function footprintTargets() {
-  if (!footprints.enabled || anim.exporting) return {};
+  if (region3DCapturing || !footprints.enabled || anim.exporting) return {};
   if (state.mode === "explore" || FRAME_MODES.includes(state.mode)) return { a: state.active };
   if (state.mode === "swipe") return { a: state.swipe.leading, b: state.swipe.trailing };
   return { a: anim.frames[anim.index] };
@@ -1119,6 +1336,7 @@ function setMode(mode) {
   if (mode !== "explore") captureAbort?.abort();
   if (mode !== "swipe") {
     destroySwipe();
+    hideSwipe3D();
     setSideBadges(null);
     $("map-wrap").classList.remove("vertical");
   }
@@ -1170,7 +1388,202 @@ const regionMode = createRegionMode({
   analyzer,
   getReleases: () => state.releases,
   showRelease: showRegionRelease,
+  is3D: () => is3D,
+  capture3DCamera,
+  goTo3DCamera,
+  render3DFrames: renderRegionFrames3D,
+  set3D,
 });
+
+// ---------------------------------------------------------------- 3D region rendering
+
+function capture3DCamera() {
+  const c = sceneView.center;
+  const cam = sceneView.camera;
+  if (!c || !cam) return null;
+  return { cx: c.x, cy: c.y, scale: sceneView.scale, heading: cam.heading ?? 0, tilt: cam.tilt ?? 0 };
+}
+
+function goTo3DCamera(camera) {
+  return sceneView
+    .goTo(
+      {
+        center: new Point({ x: camera.cx, y: camera.cy, spatialReference: { wkid: 3857 } }),
+        scale: camera.scale,
+        heading: camera.heading,
+        tilt: camera.tilt,
+      },
+      { animate: false },
+    )
+    .catch(() => {});
+}
+
+/** Same screen-space rect as regionmode's rect3dPixels: fractions of the viewport kept at the output ratio. */
+function region3DRectPx(frame3d, ratio, W, H) {
+  const [rw, rh] = ratio === "16:9" ? [16, 9] : ratio === "1:1" ? [1, 1] : [9, 16];
+  const cx = (frame3d.nx + frame3d.nw / 2) * W;
+  const cy = (frame3d.ny + frame3d.nh / 2) * H;
+  let h = frame3d.nh * H;
+  let w = (h * rw) / rh;
+  const k = Math.min(1, W / w, H / h);
+  w *= k;
+  h *= k;
+  return { x: Math.min(Math.max(cx - w / 2, 0), W - w), y: Math.min(Math.max(cy - h / 2, 0), H - h), w, h };
+}
+
+async function waitForSceneImagery(layer, signal) {
+  const lv = await sceneView.whenLayerView(layer);
+  const deadline = performance.now() + 25000;
+  // Poll instead of whenOnce: a fast load can toggle "updating" between watcher setups and miss it.
+  let quiet = 0;
+  await new Promise((resolve) => {
+    const tick = () => {
+      if (signal?.aborted || performance.now() > deadline) return resolve();
+      if (!lv.updating && !sceneView.updating) {
+        if (++quiet >= 3) return resolve();
+      } else quiet = 0;
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+  if (signal?.aborted) {
+    const err = new Error("已取消");
+    err.name = "AbortError";
+    throw err;
+  }
+  await sleep(120);
+}
+
+async function captureRegion3DFrame(frame3d, ratio, width, height, signal) {
+  const W = sceneView.width;
+  const H = sceneView.height;
+  const px = region3DRectPx(frame3d, ratio, W, H);
+  // The view has already been enlarged (camera scale adjusted to match), so a plain screenshot is
+  // rendered at the full tile detail; crop the selected screen rectangle and scale it to the output.
+  const shot = await sceneView.takeScreenshot({ format: "jpg", quality: 0.95 });
+  if (signal?.aborted) {
+    const err = new Error("已取消");
+    err.name = "AbortError";
+    throw err;
+  }
+  const data = shot.data;
+  const dw = data.width;
+  const dh = data.height;
+  const src = new OffscreenCanvas(dw, dh);
+  src.getContext("2d").putImageData(data, 0, 0);
+  const out = new OffscreenCanvas(width, height);
+  const ctx = out.getContext("2d");
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(
+    src,
+    (px.x / W) * dw,
+    (px.y / H) * dh,
+    (px.w / W) * dw,
+    (px.h / H) * dh,
+    0,
+    0,
+    width,
+    height,
+  );
+  return out.convertToBlob({ type: "image/jpeg", quality: 0.92 });
+}
+
+/**
+ * Renders one JPEG per release from the real 3D SceneView (imagery + ArcGIS Online terrain) at the
+ * frame's camera, cropped to the drawn screen rectangle. Restores the map's imagery and camera afterwards.
+ * The view container is temporarily enlarged and the camera scale divided by the same factor, so the
+ * same ground area is rendered at `scaleUp` times more pixels (detail) instead of being upscaled.
+ * @returns {Promise<Blob[]>}
+ */
+async function renderRegionFrames3D({ frame3d, ratio, width, height, releases, signal, onProgress }) {
+  if (!is3D || activeView !== sceneView) throw new Error("三维视图未就绪");
+  const prevLayers = map.layers.filter((l) => !overlayLayers.has(l)).toArray();
+  const prevCamera = capture3DCamera();
+  // Scene view screenshots would otherwise bake in footprints, labels and frames drawn as layers.
+  const overlayVisibility = new Map();
+  for (const layer of overlayLayers) {
+    if (!layer) continue;
+    overlayVisibility.set(layer, layer.visible);
+    layer.visible = false;
+  }
+  const aborted = () => {
+    if (!signal?.aborted) return;
+    const err = new Error("已取消");
+    err.name = "AbortError";
+    throw err;
+  };
+  const results = new Array(releases.length);
+  const baseW = sceneView.width;
+  const baseH = sceneView.height;
+  const px0 = region3DRectPx(frame3d, ratio, baseW, baseH);
+  const need = Math.max(width / px0.w, height / px0.h);
+  const scaleUp = Math.max(1, Math.min(4, 4096 / Math.max(baseW, baseH), need));
+  const targetW = Math.round(baseW * scaleUp);
+  const targetH = Math.round(baseH * scaleUp);
+  const host = viewContainer.parentElement;
+  const prevHostOverflow = host?.style.overflow ?? "";
+  const waitViewSize = (w, h) =>
+    new Promise((resolve) => {
+      const started = performance.now();
+      const check = () => {
+        if (
+          (Math.abs(sceneView.width - w) <= 1 && Math.abs(sceneView.height - h) <= 1) ||
+          performance.now() - started > 4000
+        ) {
+          resolve();
+        } else requestAnimationFrame(check);
+      };
+      requestAnimationFrame(check);
+    });
+  region3DCapturing = true;
+  try {
+    aborted();
+    if (scaleUp > 1.01) {
+      if (host) host.style.overflow = "hidden";
+      viewContainer.style.left = "0";
+      viewContainer.style.top = "0";
+      viewContainer.style.width = `${targetW}px`;
+      viewContainer.style.height = `${targetH}px`;
+      await waitViewSize(targetW, targetH);
+    }
+    const cam = frame3d.camera;
+    await sceneView.goTo(
+      {
+        center: new Point({ x: cam.cx, y: cam.cy, spatialReference: { wkid: 3857 } }),
+        scale: cam.scale / scaleUp,
+        heading: cam.heading,
+        tilt: cam.tilt,
+      },
+      { animate: false },
+    );
+    for (let i = 0; i < releases.length; i++) {
+      aborted();
+      for (const layer of overlayVisibility.keys()) layer.visible = false;
+      const layer = tileLayer(releases[i]);
+      setImagery([layer]);
+      await waitForSceneImagery(layer, signal);
+      aborted();
+      results[i] = await captureRegion3DFrame(frame3d, ratio, width, height, signal);
+      onProgress?.(i + 1, releases.length);
+    }
+  } finally {
+    region3DCapturing = false;
+    if (scaleUp > 1.01) {
+      viewContainer.style.width = "";
+      viewContainer.style.height = "";
+      viewContainer.style.left = "";
+      viewContainer.style.top = "";
+      await waitViewSize(baseW, baseH);
+    }
+    if (host) host.style.overflow = prevHostOverflow;
+    for (const [layer, visible] of overlayVisibility) layer.visible = visible;
+    setImagery(prevLayers);
+    if (prevCamera) await goTo3DCamera(prevCamera);
+    updateFootprints();
+  }
+  return results;
+}
 
 const downloadMode = createDownloadMode({
   view,
@@ -1199,6 +1612,110 @@ function onReleaseListChanged() {
     showActiveLabel();
   } else if (state.mode === "swipe") renderSwipeSelects();
   else if (state.mode === "animate") refreshAnimate();
+}
+
+// ---------------------------------------------------------------- 2D / 3D view switching
+
+let switchingView = false;
+
+function updateTerrainExagUi() {
+  const row = $("terrain-exag-row");
+  const input = $("terrain-exag");
+  const label = $("terrain-exag-label");
+  if (!row || !input || !label) return;
+  row.hidden = !is3D;
+  input.value = String(terrainExag);
+  label.textContent = formatTerrainExag(terrainExag);
+}
+
+function applyTerrainExag(value) {
+  const next = normalizeTerrainExag(value);
+  if (Math.abs(next - terrainExag) < 1e-6) {
+    updateTerrainExagUi();
+    return;
+  }
+  terrainExag = next;
+  // A property change on a custom elevation layer does not rebuild its tiles, so replace the layer.
+  const swap = (map3d) => {
+    const ground = map3d?.ground;
+    if (!ground) return;
+    ground.layers.removeAll();
+    ground.layers.add(createTerrainLayer());
+  };
+  swap(map);
+  if (swipe3d.map) swap(swipe3d.map);
+  updateTerrainExagUi();
+  writeHash();
+  // The terrain height under a 3D video frame changes with the exaggeration, so redraw the frame.
+  if (is3D && state.mode === "region") regionMode.onViewChange();
+}
+
+function updateToggleButton() {
+  const btn = $("toggle-3d");
+  if (!btn) return;
+  btn.classList.toggle("on", is3D);
+  btn.setAttribute("aria-pressed", String(is3D));
+  btn.title = is3D ? "切换回二维模式" : "切换到三维模式（加载 ArcGIS Online 地形）";
+  $("toggle-3d-label").textContent = is3D ? "2D" : "3D";
+  updateTerrainExagUi();
+}
+
+function afterViewChange() {
+  if (state.mode === "explore") showExplore();
+  else if (state.mode === "swipe") showSwipe();
+  else if (state.mode === "animate") showFrame(anim.index);
+  refreshFootprints.now();
+  refreshLocalChanges();
+  refreshCaptureList();
+  yearly.refresh();
+}
+
+async function set3D(on) {
+  if (switchingView || on === is3D) return;
+  if (anim.exporting || regionMode.busy || downloadMode.busy) return;
+  switchingView = true;
+  const btn = $("toggle-3d");
+  btn.disabled = true;
+  try {
+    if (on) {
+      const center = mapView.center?.clone();
+      const scale = mapView.scale * Math.cos(((center?.latitude ?? 0) * Math.PI) / 180);
+      const rotation = mapView.rotation ?? 0;
+      mapView.container = null;
+      sceneView.container = viewContainer;
+      activeView = sceneView;
+      is3D = true;
+      await sceneView.when();
+      await sceneView
+        .goTo(
+          { center: center ?? initial.center ?? [115.955, 39.03], scale, heading: rotation ? 360 - rotation : 0, tilt: 55 },
+          { animate: false },
+        )
+        .catch(() => {});
+      // ArcGIS Online terrain is required for the 3D scene; keep a flat fallback if it cannot load.
+      await map.ground.load().catch(() => {});
+    } else {
+      if (state.mode === "swipe") hideSwipe3D();
+      const center = sceneView.center?.clone();
+      const scale = sceneView.scale / Math.cos(((center?.latitude ?? 0) * Math.PI) / 180);
+      const rot = sceneView.viewpoint?.rotation ?? 0;
+      const rotation = ((rot % 360) + 360) % 360;
+      sceneView.container = null;
+      mapView.container = viewContainer;
+      activeView = mapView;
+      is3D = false;
+      await mapView.when();
+      await mapView.goTo({ center, scale, rotation }, { animate: false }).catch(() => {});
+    }
+    mountSearch();
+    regionMode.onViewChange();
+    updateToggleButton();
+    afterViewChange();
+    writeHash();
+  } finally {
+    switchingView = false;
+    btn.disabled = false;
+  }
 }
 
 // ---------------------------------------------------------------- local change analysis
@@ -1237,9 +1754,10 @@ function releaseAt(event) {
   if (state.mode === "explore" || FRAME_MODES.includes(state.mode)) return state.active;
   if (state.mode === "animate") return anim.frames[anim.index];
   const s = state.swipe;
-  if (!s.widget) return null;
+  if (!is3D && !s.widget) return null;
+  const pct = is3D ? s.pct : s.widget.position;
   const ratio = s.direction === "vertical" ? event.y / view.height : event.x / view.width;
-  return ratio * 100 < s.widget.position ? s.leading : s.trailing;
+  return ratio * 100 < pct ? s.leading : s.trailing;
 }
 
 function metadataContent(release, md) {
@@ -1263,7 +1781,7 @@ function metadataContent(release, md) {
 
 /** In region mode a click on a capture footprint frames that footprint instead of opening the popup. */
 async function frameClickedFootprint(event) {
-  if (state.mode !== "region" || regionMode.drawing || !footprints.a.layer.visible) return false;
+  if (state.mode !== "region" || is3D || regionMode.drawing || !footprints.a.layer.visible) return false;
   if (regionMode.isOnFrame(event.x, event.y)) return false;
   const { results } = await view.hitTest(event, { include: [footprints.a.layer] });
   const polygon = footprints.a.polygons[results[0]?.graphic?.attributes?.idx];
@@ -1323,10 +1841,12 @@ function readHash() {
     center: c.length === 2 && c.every(Number.isFinite) ? c : null,
     zoom: Number.isFinite(zoom) && zoom > 0 ? zoom : null,
     rotation: Number.isFinite(rot) ? ((rot % 360) + 360) % 360 : 0,
+    is3D: p.get("d") === "3",
     mode: MODES.includes(p.get("mode")) ? p.get("mode") : "explore",
     release: Number(p.get("r")) || null,
     localOnly: p.get("local") !== "0",
     footprints: p.get("fp") !== "0",
+    terrainExag: normalizeTerrainExag(p.get("te") ?? 1),
   };
 }
 
@@ -1340,22 +1860,67 @@ function writeHash() {
     local: state.localOnly ? "1" : "0",
     fp: footprints.enabled ? "1" : "0",
   });
-  if (Math.abs(view.rotation) > 0.01) p.set("rot", String(Math.round(view.rotation)));
+  if (is3D) p.set("d", "3");
+  if (terrainExag !== 1) p.set("te", String(terrainExag));
+  // Float noise around 360° should not leak a "rot=360" into the shared link.
+  const rot = Math.round(view.rotation) % 360;
+  if (rot) p.set("rot", String(rot));
   history.replaceState(null, "", `#${p}`);
 }
 
 // ---------------------------------------------------------------- UI wiring
 
-for (const btn of document.querySelectorAll(".mode-btn")) {
+for (const btn of document.querySelectorAll(".mode-btn[data-mode]")) {
   btn.addEventListener("click", () => setMode(btn.dataset.mode));
 }
+
+$("toggle-3d").addEventListener("click", () => set3D(!is3D));
+$("terrain-exag").addEventListener("input", (e) => {
+  $("terrain-exag-label").textContent = formatTerrainExag(normalizeTerrainExag(e.target.value));
+});
+$("terrain-exag").addEventListener("change", (e) => {
+  // Rendering 3D frames relies on the terrain staying unchanged while it runs.
+  if (regionMode.busy || downloadMode.busy || anim.exporting) {
+    updateTerrainExagUi();
+    return;
+  }
+  applyTerrainExag(e.target.value);
+});
+
+// Dragging the divider in the 3D swipe view: the leading imagery is clipped on top of the trailing scene.
+$("swipe3d-divider").addEventListener("pointerdown", (event) => {
+  if (!is3D || state.mode !== "swipe") return;
+  event.preventDefault();
+  const divider = event.currentTarget;
+  divider.setPointerCapture?.(event.pointerId);
+  const move = (ev) => {
+    const rect = $("map-wrap").getBoundingClientRect();
+    const vertical = state.swipe.direction === "vertical";
+    const pct = vertical
+      ? ((ev.clientY - rect.top) / rect.height) * 100
+      : ((ev.clientX - rect.left) / rect.width) * 100;
+    state.swipe.pct = Math.max(1, Math.min(99, pct));
+    setSwipe3DClip();
+  };
+  const up = () => {
+    divider.removeEventListener("pointermove", move);
+    divider.removeEventListener("pointerup", up);
+    divider.removeEventListener("pointercancel", up);
+  };
+  divider.addEventListener("pointermove", move);
+  divider.addEventListener("pointerup", up);
+  divider.addEventListener("pointercancel", up);
+});
 
 $("local-only").addEventListener("change", (e) => {
   state.localOnly = e.target.checked;
   onReleaseListChanged();
   writeHash();
 });
-$("ref-toggle").addEventListener("change", (e) => (referenceLayer.visible = e.target.checked));
+$("ref-toggle").addEventListener("change", (e) => {
+  referenceLayer.visible = e.target.checked;
+  if (swipe3d.reference) swipe3d.reference.visible = e.target.checked;
+});
 
 const yearly = createYearlyUpdates({
   view,
@@ -1441,21 +2006,74 @@ $("fp-toggle").checked = footprints.enabled;
 referenceLayer.visible = true;
 $("ref-toggle").checked = true;
 
-await view.when();
-if (new URLSearchParams(location.search).has("debug")) window.__wayback = { view, state };
+// MapView must be constructed with its container; SceneView can start detached and be attached later.
+await mapView.when();
+if (initial.is3D) {
+  const center = initial.center ?? [115.955, 39.03];
+  const zoom = initial.zoom ?? 14;
+  const lat = Array.isArray(center) ? center[1] : center.latitude;
+  // Same Web-Mercator scale correction as set3D(), so toggling back recovers the original 2D zoom.
+  const scale = (591657527.591555 / 2 ** zoom) * Math.cos((lat * Math.PI) / 180);
+  mapView.container = null;
+  sceneView.container = viewContainer;
+  activeView = sceneView;
+  is3D = true;
+  await sceneView.when();
+  await sceneView
+    .goTo(
+      {
+        center,
+        scale,
+        heading: initial.rotation ? 360 - initial.rotation : 0,
+        tilt: 55,
+      },
+      { animate: false },
+    )
+    .catch(() => {});
+  await map.ground.load().catch(() => {});
+  mountSearch();
+}
+updateToggleButton();
+if (new URLSearchParams(location.search).has("debug")) {
+  window.__wayback = {
+    view,
+    state,
+    mapView,
+    sceneView,
+    set3D,
+    regionMode,
+    get is3D() {
+      return is3D;
+    },
+    get activeView() {
+      return activeView;
+    },
+  };
+}
 setMode(initial.mode);
 // Panning across the antimeridian leaves x outside the world; every query and tile calculation expects it inside.
 const WORLD_HALF_WIDTH = 20037508.342789244;
+const onStationary = debounce(() => {
+  if (switchingView || !view.center) return;
+  // Same place on screen. An instant re-centre does not make the view stationary again, so carry on here.
+  if (Math.abs(view.center.x) > WORLD_HALF_WIDTH) view.center = [view.center.longitude, view.center.latitude];
+  writeHash();
+  if (state.mode === "region") regionMode.onStationary?.();
+  refreshLocalChanges();
+  refreshFootprints.now();
+  refreshCaptureList();
+  yearly.refresh();
+}, 400);
 reactiveUtils.when(
-  () => view.stationary,
-  debounce(() => {
-    // Same place on screen. An instant re-centre does not make the view stationary again, so carry on here.
-    if (Math.abs(view.center.x) > WORLD_HALF_WIDTH) view.center = [view.center.longitude, view.center.latitude];
-    writeHash();
-    refreshLocalChanges();
-    refreshFootprints.now();
-    refreshCaptureList();
-    yearly.refresh();
-  }, 400),
+  () => mapView.stationary,
+  () => {
+    if (!switchingView && activeView === mapView) onStationary();
+  },
   { initial: true },
+);
+reactiveUtils.when(
+  () => sceneView.stationary,
+  () => {
+    if (!switchingView && activeView === sceneView) onStationary();
+  },
 );

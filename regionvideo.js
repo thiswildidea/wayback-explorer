@@ -7,30 +7,39 @@ const TILE = 256;
 const MAX_LEVEL = 19;
 // Beyond the imagery's deepest level the tile is missing; magnify an ancestor instead, up to this many levels.
 const MAX_ANCESTORS = 5;
-const ATTRIBUTION = "Esri World Imagery Wayback · Esri, Maxar, Earthstar Geographics";
 
 function toPixel(x, y, level) {
   const scale = (TILE * 2 ** level) / (2 * ORIGIN);
   return [(x + ORIGIN) * scale, (ORIGIN - y) * scale];
 }
 
-/** Smallest zoom level at which the extent is at least `height` pixels tall, so frames are never upscaled. */
-export function chooseLevel(extent, height) {
-  const heightAtZero = ((extent.ymax - extent.ymin) * TILE) / (2 * ORIGIN);
+/** Smallest zoom level at which a map length is at least `height` pixels tall, so frames are never upscaled. */
+export function chooseLevelForHeight(mapHeight, height) {
+  const heightAtZero = (mapHeight * TILE) / (2 * ORIGIN);
   return Math.max(0, Math.min(MAX_LEVEL, Math.ceil(Math.log2(height / heightAtZero))));
 }
 
+/** Same, for a north-up extent. */
+export function chooseLevel(extent, height) {
+  return chooseLevelForHeight(extent.ymax - extent.ymin, height);
+}
+
+// A stalled tile must not block the whole video render; fall back to an ancestor tile instead.
+const TILE_TIMEOUT_MS = 15000;
+
 async function loadTile(url, signal) {
-  const res = await fetch(url, { signal });
+  let tileSignal = signal;
+  if (typeof AbortSignal.timeout === "function") {
+    const timeout = AbortSignal.timeout(TILE_TIMEOUT_MS);
+    tileSignal = signal && typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeout]) : timeout;
+  }
+  const res = await fetch(url, { signal: tileSignal });
   if (!res.ok) return null;
   return createImageBitmap(await res.blob());
 }
 
-/**
- * Renders one release over `extent` into a JPEG of `width` x `height`.
- * @returns {Promise<Blob>}
- */
-export async function renderFrame(release, extent, level, width, height, signal) {
+/** Paints one release over a north-up `extent` onto an OffscreenCanvas of `width` x `height`. */
+async function paintNorthUp(release, extent, level, width, height, signal) {
   const [px0, py0] = toPixel(extent.xmin, extent.ymax, level);
   const [px1, py1] = toPixel(extent.xmax, extent.ymin, level);
   const sx = width / (px1 - px0);
@@ -83,7 +92,78 @@ export async function renderFrame(release, extent, level, width, height, signal)
   } finally {
     for (const promise of tiles.values()) promise.then((b) => b?.close(), () => {});
   }
-  return canvas.convertToBlob({ type: "image/jpeg", quality: 0.92 });
+  return canvas;
+}
+
+const normAngle = (deg) => ((deg % 360) + 360) % 360;
+
+/** Corners of a screen-aligned frame (NW, NE, SE, SW) in map coordinates. */
+function frameCorners(frame) {
+  const rad = (normAngle(frame.rotation ?? 0) * Math.PI) / 180;
+  const ux = Math.cos(rad);
+  const uy = Math.sin(rad);
+  const vx = Math.sin(rad);
+  const vy = -Math.cos(rad);
+  const hw = frame.width / 2;
+  const hh = frame.height / 2;
+  return [
+    [frame.cx - ux * hw - vx * hh, frame.cy - uy * hw - vy * hh],
+    [frame.cx + ux * hw - vx * hh, frame.cy + uy * hw - vy * hh],
+    [frame.cx + ux * hw + vx * hh, frame.cy + uy * hw + vy * hh],
+    [frame.cx - ux * hw + vx * hh, frame.cy - uy * hw + vy * hh],
+  ];
+}
+
+/**
+ * Renders one release over a frame into a JPEG of `width` x `height`.
+ * `frame = { cx, cy, width, height, rotation }`: width/height are map-unit sizes along the frame's
+ * screen-right / screen-down axes, and `rotation` is the clockwise north offset (like MapView.rotation).
+ * When rotation is non-zero the north-up tiles are rotated to match the frame's on-screen orientation.
+ * @returns {Promise<Blob>}
+ */
+export async function renderFrame(release, frame, level, width, height, signal) {
+  const rotation = normAngle(frame.rotation ?? 0);
+  if (rotation < 0.01) {
+    const extent = {
+      xmin: frame.cx - frame.width / 2,
+      xmax: frame.cx + frame.width / 2,
+      ymin: frame.cy - frame.height / 2,
+      ymax: frame.cy + frame.height / 2,
+    };
+    const canvas = await paintNorthUp(release, extent, level, width, height, signal);
+    return canvas.convertToBlob({ type: "image/jpeg", quality: 0.92 });
+  }
+
+  const corners = frameCorners(frame);
+  const xs = corners.map((p) => p[0]);
+  const ys = corners.map((p) => p[1]);
+  const bbox = { xmin: Math.min(...xs), xmax: Math.max(...xs), ymin: Math.min(...ys), ymax: Math.max(...ys) };
+  const rad = (rotation * Math.PI) / 180;
+  const ux = Math.cos(rad);
+  const uy = Math.sin(rad);
+  const vx = Math.sin(rad);
+  const vy = -Math.cos(rad);
+  const mapPerPixel = frame.height / height;
+  // North-up intermediate covering the rotated frame's bounding box at the same map resolution.
+  const bw = Math.max(1, Math.ceil((bbox.xmax - bbox.xmin) / mapPerPixel));
+  const bh = Math.max(1, Math.ceil((bbox.ymax - bbox.ymin) / mapPerPixel));
+  const north = await paintNorthUp(release, bbox, level, bw, bh, signal);
+  const rx = (bbox.xmax - bbox.xmin) / bw;
+  const ry = (bbox.ymax - bbox.ymin) / bh;
+
+  const out = new OffscreenCanvas(width, height);
+  const ctx = out.getContext("2d");
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, width, height);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  // Map tile pixels (north-up canvas) -> screen-aligned, rotated output pixels.
+  const ox = width / 2 + ((bbox.xmin - frame.cx) * ux + (bbox.ymax - frame.cy) * uy) / mapPerPixel;
+  const oy = height / 2 + ((bbox.xmin - frame.cx) * vx + (bbox.ymax - frame.cy) * vy) / mapPerPixel;
+  ctx.setTransform((rx * ux) / mapPerPixel, (rx * vx) / mapPerPixel, (-ry * uy) / mapPerPixel, (-ry * vy) / mapPerPixel, ox, oy);
+  ctx.drawImage(north, 0, 0);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  return out.convertToBlob({ type: "image/jpeg", quality: 0.92 });
 }
 
 /**
@@ -132,7 +212,7 @@ function roundedRect(ctx, x, y, w, h, r) {
 /** Placeholders a card template can use. */
 export const CARD_PLACEHOLDERS = ["标题", "副标题", "起止日期", "起始日期", "结束日期", "期数", "制作者"];
 export const DEFAULT_INTRO_TEXT = "{标题}\n{副标题}\n{起止日期}\n共 {期数} 期影像";
-export const DEFAULT_OUTRO_TEXT = "{标题}\n制作：{制作者}\n影像来源：Esri World Imagery Wayback";
+export const DEFAULT_OUTRO_TEXT = "{标题}\n制作：{制作者}";
 
 /** @returns {VideoOverlay} */
 export function defaultOverlay() {
@@ -449,16 +529,6 @@ function drawCustomTitles(ctx, area, overlay) {
 
 const DEFAULT_FONT = '"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif';
 
-function drawAttribution(ctx, area) {
-  const { u, x0, x1, y1 } = area;
-  ctx.font = `${Math.round(18 * u)}px "Segoe UI", sans-serif`;
-  ctx.fillStyle = "rgba(255,255,255,0.7)";
-  ctx.textAlign = "right";
-  ctx.textBaseline = "bottom";
-  ctx.fillText(ATTRIBUTION, x1, y1, x1 - x0);
-  ctx.textAlign = "left";
-}
-
 function niceDistance(maxMeters) {
   const pow = 10 ** Math.floor(Math.log10(maxMeters));
   let best = pow;
@@ -467,34 +537,42 @@ function niceDistance(maxMeters) {
 }
 
 /** North arrow in the top-right corner of the safe area, and a scale bar whose baseline is at `y`. */
-function drawMapDecor(ctx, area, metersPerPixel, y) {
+function drawMapDecor(ctx, area, metersPerPixel, y, rotation = 0) {
   const { width } = ctx.canvas;
   const { u } = area;
   const cx = area.x1 - 32 * u;
   const cy = area.y0 + 24 * u;
   const r = 22 * u;
+  const rad = (normAngle(rotation) * Math.PI) / 180;
   ctx.save();
+  // The arrow turns with the video's map orientation; the "N" stays upright just beyond its tip.
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(rad);
   ctx.shadowColor = "rgba(0,0,0,0.6)";
   ctx.shadowBlur = 4 * u;
   ctx.fillStyle = "#ffffff";
   ctx.beginPath();
-  ctx.moveTo(cx, cy - r);
-  ctx.lineTo(cx + r * 0.55, cy + r * 0.7);
-  ctx.lineTo(cx, cy + r * 0.35);
+  ctx.moveTo(0, -r);
+  ctx.lineTo(r * 0.55, r * 0.7);
+  ctx.lineTo(0, r * 0.35);
   ctx.closePath();
   ctx.fill();
   ctx.fillStyle = "rgba(255,255,255,0.45)";
   ctx.beginPath();
-  ctx.moveTo(cx, cy - r);
-  ctx.lineTo(cx - r * 0.55, cy + r * 0.7);
-  ctx.lineTo(cx, cy + r * 0.35);
+  ctx.moveTo(0, -r);
+  ctx.lineTo(-r * 0.55, r * 0.7);
+  ctx.lineTo(0, r * 0.35);
   ctx.closePath();
   ctx.fill();
+  ctx.restore();
+  ctx.shadowColor = "rgba(0,0,0,0.6)";
+  ctx.shadowBlur = 4 * u;
   ctx.fillStyle = "#ffffff";
   ctx.font = `700 ${Math.round(20 * u)}px "Segoe UI", sans-serif`;
   ctx.textAlign = "center";
-  ctx.textBaseline = "bottom";
-  ctx.fillText("N", cx, cy - r - 4 * u);
+  ctx.textBaseline = "middle";
+  ctx.fillText("N", cx + Math.sin(rad) * (r + 12 * u), cy - Math.cos(rad) * (r + 12 * u));
 
   if (metersPerPixel > 0) {
     const meters = niceDistance(metersPerPixel * Math.min(width * 0.22, (area.x1 - area.x0) * 0.4));
@@ -792,8 +870,7 @@ function drawOverlay(ctx, frame, progress, frames, overlay = defaultOverlay(), d
   ctx.fillText(frames.at(-1).captureDate.slice(0, 4), barX1, barY + 16 * u);
   ctx.textAlign = "left";
 
-  if (decor.compass) drawMapDecor(ctx, area, decor.metersPerPixel / (decor.scale ?? 1), barTop - 28 * u);
-  drawAttribution(ctx, area);
+  if (decor.compass) drawMapDecor(ctx, area, decor.metersPerPixel / (decor.scale ?? 1), barTop - 28 * u, decor.rotation ?? 0);
 }
 
 /** @typedef {'crossfade'|'fade'|'pageFlip'|'slide'|'wipe'|'zoom'} TransitionKind */
@@ -1090,6 +1167,7 @@ const KEN_BURNS = 0.06;
  * @property {boolean} [compass]     north arrow and scale bar
  * @property {boolean} [preview]     on-screen preview, where the safe-area guide may be drawn
  * @property {number} [metersPerPixel]
+ * @property {number} [rotation]     clockwise north offset (degrees) of the frame, rotates the north arrow
  * @property {VideoOverlay | (() => VideoOverlay)} [overlay]  a function is read on every frame, so edits show live
  * @property {(i: number, n: number) => void} [onProgress]
  */
@@ -1161,6 +1239,7 @@ function playSequence(canvas, frames, opts) {
     drawOverlay(ctx, showNext ? frames[i + 1] : frames[i], (i + fade) / Math.max(1, n - 1), frames, resolveOverlay(overlay), {
       compass: opts.compass,
       metersPerPixel: opts.metersPerPixel,
+      rotation: opts.rotation,
       scale: showNext ? sNext : sCur,
     });
   };
@@ -1273,8 +1352,7 @@ function playCompare(canvas, frames, opts) {
       ctx.fillText(`制作：${current.author.trim()}`, area.cx, pillY + 60 * u, area.x1 - area.x0);
       ctx.textAlign = "left";
     }
-    if (opts.compass) drawMapDecor(ctx, area, opts.metersPerPixel, pillY - 60 * u);
-    drawAttribution(ctx, area);
+    if (opts.compass) drawMapDecor(ctx, area, opts.metersPerPixel, pillY - 60 * u, opts.rotation ?? 0);
   };
 
   const { total, drawAt } = withCards(ctx, bodyTotal, opts, drawBody, before, after, 2, overlay);

@@ -21,16 +21,17 @@ const CONCURRENCY = 8;
  * @property {Capture[]|null} captures largest first; null when the query failed
  */
 
-/** @param {{Polygon: any, clipOperator: any, areaOperator: any}} sdk ArcGIS modules used for the geometry */
-export function createRegionAnalyzer({ Polygon, clipOperator, areaOperator }) {
+/** @param {{Polygon: any, clipOperator: any, areaOperator: any, intersectionOperator: any}} sdk ArcGIS modules used for the geometry */
+export function createRegionAnalyzer({ Polygon, clipOperator, areaOperator, intersectionOperator }) {
   const cache = new Map();
 
-  function summarize(features, extent) {
-    const total = extent.width * extent.height;
+  function summarize(features, extent, clipPolygon) {
+    const total = clipPolygon ? Math.abs(areaOperator.execute(clipPolygon)) : extent.width * extent.height;
+    if (!total) return [];
     const byKey = new Map();
     for (const f of features) {
       const polygon = new Polygon({ rings: f.rings, spatialReference: { wkid: 3857 } });
-      const clipped = clipOperator.execute(polygon, extent);
+      const clipped = clipPolygon ? intersectionOperator.execute(polygon, clipPolygon) : clipOperator.execute(polygon, extent);
       if (!clipped) continue;
       const share = Math.abs(areaOperator.execute(clipped)) / total;
       if (share < MIN_SHARE) continue;
@@ -42,12 +43,13 @@ export function createRegionAnalyzer({ Polygon, clipOperator, areaOperator }) {
     return [...byKey.values()].sort((a, b) => b.share - a.share);
   }
 
-  function capturesIn(release, extent, level, generalize, signal) {
+  function capturesIn(release, extent, level, generalize, signal, clipPolygon) {
     const { xmin, ymin, xmax, ymax } = extent;
-    const key = [release.releaseNum, level, xmin, ymin, xmax, ymax].map((v) => Math.round(v)).join("|");
+    const shape = clipPolygon ? clipPolygon.rings[0].map((p) => `${Math.round(p[0])},${Math.round(p[1])}`).join(";") : "";
+    const key = [release.releaseNum, level, xmin, ymin, xmax, ymax].map((v) => Math.round(v)).join("|") + (shape ? `|${shape}` : "");
     if (!cache.has(key)) {
       const promise = queryFootprints(release, extent, level, generalize, signal).then(({ features }) =>
-        summarize(features, extent),
+        summarize(features, extent, clipPolygon),
       );
       promise.catch(() => cache.delete(key));
       cache.set(key, promise);
@@ -63,7 +65,7 @@ export function createRegionAnalyzer({ Polygon, clipOperator, areaOperator }) {
    * @param {number} generalize metres
    * @returns {Promise<ReleaseCaptures[]>} in the order of `releases`
    */
-  async function analyze(releases, extent, level, generalize, { signal, onProgress } = {}) {
+  async function analyze(releases, extent, level, generalize, { signal, onProgress, clipPolygon } = {}) {
     const results = new Array(releases.length);
     let next = 0;
     let done = 0;
@@ -71,7 +73,10 @@ export function createRegionAnalyzer({ Polygon, clipOperator, areaOperator }) {
       while (next < releases.length) {
         const i = next++;
         try {
-          results[i] = { release: releases[i], captures: await capturesIn(releases[i], extent, level, generalize, signal) };
+          results[i] = {
+            release: releases[i],
+            captures: await capturesIn(releases[i], extent, level, generalize, signal, clipPolygon),
+          };
         } catch (err) {
           if (signal?.aborted) throw err;
           results[i] = { release: releases[i], captures: null };
@@ -88,9 +93,10 @@ export function createRegionAnalyzer({ Polygon, clipOperator, areaOperator }) {
    * metadata of those releases only. Metadata services of old releases can take tens of seconds each,
    * so this is much quicker than querying all of them.
    * @param {(phase: "tiles"|"metadata", done: number, total?: number) => void} [onProgress]
+   * @param {import("@arcgis/core/geometry/Polygon").default} [options.clipPolygon] 3D 框选地面多边形，只统计落在里面的瓦片
    * @returns {Promise<{results: ReleaseCaptures[], level: number}>} results newest first
    */
-  async function analyzeArea(releases, extent, zoom, generalize, { signal, onProgress } = {}) {
+  async function analyzeArea(releases, extent, zoom, generalize, { signal, onProgress, clipPolygon } = {}) {
     let requests = 0;
     const { releases: candidates, level } = await getChangedReleasesInExtent(releases, extent, zoom, {
       signal,
@@ -98,6 +104,7 @@ export function createRegionAnalyzer({ Polygon, clipOperator, areaOperator }) {
     });
     const results = await analyze(candidates, extent, level, generalize, {
       signal,
+      clipPolygon,
       onProgress: (done, total) => onProgress?.("metadata", done, total),
     });
     return { results, level };
