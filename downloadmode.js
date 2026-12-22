@@ -1,7 +1,6 @@
 // "影像下载" mode: draw a rectangle of any shape, pick a release and a zoom level, download a stitched GeoTIFF.
 
 import { captureChanges } from "./analysis.js";
-import { chooseLevel } from "./regionvideo.js";
 import { pixelGrid, downloadGeoTiff } from "./tiledownload.js";
 
 const MIN_DRAW_PX = 16;
@@ -46,28 +45,22 @@ export function createDownloadMode({ view, layer, sdk, analyzer, getReleases, sh
 
   const point = (x, y) => new Point({ x, y, spatialReference: view.spatialReference });
 
-  function pointInPolygon(points, x, y) {
-    let inside = false;
-    for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
-      const a = points[i];
-      const b = points[j];
-      if (a.y > y !== b.y > y && x < ((b.x - a.x) * (y - a.y)) / (b.y - a.y) + a.x) inside = !inside;
-    }
-    return inside;
-  }
-
   // ------------------------------------------------------------ drawing and adjusting the frame
 
   function drawExtent(extent) {
     layer.removeAll();
     if (!extent) return;
     const { xmin, ymin, xmax, ymax } = extent;
-    const W = 2.2e7;
+    // A world-sized ring would be draped over the whole globe in 3D, so there it only reaches well past the frame.
+    const in3d = view.type === "3d";
+    const cx = in3d ? (xmin + xmax) / 2 : 0;
+    const cy = in3d ? (ymin + ymax) / 2 : 0;
+    const W = in3d ? Math.min(2.2e7, Math.max(xmax - xmin, ymax - ymin) * 20) : 2.2e7;
     layer.add(
       new Graphic({
         geometry: new Polygon({
           rings: [
-            [[-W, W], [W, W], [W, -W], [-W, -W], [-W, W]],
+            [[cx - W, cy + W], [cx + W, cy + W], [cx + W, cy - W], [cx - W, cy - W], [cx - W, cy + W]],
             [[xmin, ymax], [xmin, ymin], [xmax, ymin], [xmax, ymax], [xmin, ymax]],
           ],
           spatialReference: view.spatialReference,
@@ -138,19 +131,14 @@ export function createDownloadMode({ view, layer, sdk, analyzer, getReleases, sh
       const p = view.toScreen(point(cx, cy));
       if (Math.hypot(p.x - x, p.y - y) <= HANDLE_PX) return { kind: "resize", anchor: { x: ax, y: ay }, cursor };
     }
-    const outline = [
-      [xmin, ymax],
-      [xmax, ymax],
-      [xmax, ymin],
-      [xmin, ymin],
-    ].map(([px, py]) => view.toScreen(point(px, py)));
-    if (pointInPolygon(outline, x, y)) return { kind: "move", cursor: "move" };
+    const a = view.toScreen(point(xmin, ymax));
+    const b = view.toScreen(point(xmax, ymin));
+    if (x > a.x && x < b.x && y > a.y && y < b.y) return { kind: "move", cursor: "move" };
     return null;
   }
 
   function editedExtent(edit, x, y) {
     const p = view.toMap({ x, y });
-    if (!p) return null;
     if (edit.kind === "move") {
       const dx = p.x - edit.origin.x;
       const dy = p.y - edit.origin.y;
@@ -170,21 +158,15 @@ export function createDownloadMode({ view, layer, sdk, analyzer, getReleases, sh
   // The drag's own origin can lag behind the press by the movement threshold, enough to miss a corner handle.
   let pressedAt = null;
   view.on("pointer-down", (event) => {
-    // Right-click drag rotates the map; do not leave a stale press point for the next left drag.
-    if (event.button === 2) return;
     pressedAt = { x: event.x, y: event.y };
   });
 
   view.on("drag", (event) => {
-    if (event.button === 2) return;
     if (!layer.visible) return;
     if (s.drawing) {
       event.stopPropagation();
       if (event.action === "start") return;
-      const from = view.toMap(event.origin);
-      const to = view.toMap({ x: event.x, y: event.y });
-      if (!from || !to) return;
-      const extent = extentOf(from, to);
+      const extent = extentOf(view.toMap(event.origin), view.toMap({ x: event.x, y: event.y }));
       drawExtent(extent);
       if (event.action !== "end") return;
       if (Math.abs(event.x - event.origin.x) < MIN_DRAW_PX || Math.abs(event.y - event.origin.y) < MIN_DRAW_PX) {
@@ -198,24 +180,17 @@ export function createDownloadMode({ view, layer, sdk, analyzer, getReleases, sh
     if (event.action === "start") {
       const at = pressedAt ?? event.origin;
       const hit = frameHit(at.x, at.y);
-      const origin = hit ? view.toMap(at) : null;
-      if (!origin) return;
-      edit = { ...hit, start: s.extent.clone(), origin, current: s.extent };
+      if (!hit) return;
+      edit = { ...hit, start: s.extent.clone(), origin: view.toMap(at), current: s.extent };
     }
     if (!edit) return;
     event.stopPropagation();
-    if (event.action === "end") {
-      const done = edit;
-      edit = null;
-      const next = editedExtent(done, event.x, event.y);
-      if (next) useExtent(next);
-      else drawExtent(s.extent);
-      return;
-    }
-    const next = editedExtent(edit, event.x, event.y);
-    if (!next) return;
-    edit.current = next;
-    drawExtent(next);
+    edit.current = editedExtent(edit, event.x, event.y);
+    drawExtent(edit.current);
+    if (event.action !== "end") return;
+    const done = edit;
+    edit = null;
+    useExtent(done.current);
   });
 
   view.on("pointer-move", (event) => {
@@ -283,7 +258,6 @@ export function createDownloadMode({ view, layer, sdk, analyzer, getReleases, sh
       const { results, level } = await analyzer.analyzeArea(
         getReleases(),
         s.extent,
-        chooseLevel(s.extent, ANALYSIS_PIXELS),
         generalize,
         {
           signal: abort.signal,
@@ -296,7 +270,11 @@ export function createDownloadMode({ view, layer, sdk, analyzer, getReleases, sh
         },
       );
       if (abort !== s.analysisAbort) return;
-      s.changes = captureChanges(results).reverse();
+      // The download picks a release and a level of its own, so one entry per release is listed.
+      const seen = new Set();
+      s.changes = captureChanges(results)
+        .reverse()
+        .filter((c) => (seen.has(c.release.releaseNum) ? false : seen.add(c.release.releaseNum)));
       s.deepest = level;
       renderReleaseOptions();
       setStatus("dl-analysis", s.changes.length ? `框内有 ${s.changes.length} 次不同的拍摄，可在上面选择` : "框内没有找到拍摄记录，可直接下载最新版本");

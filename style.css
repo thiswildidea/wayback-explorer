@@ -83,8 +83,6 @@ html, body {
   border-radius: 2px;
   background: var(--accent);
 }
-.view-toggle { margin-top: auto; border-top: 1px solid var(--line); border-radius: 0 0 8px 8px; }
-.view-toggle.on { color: var(--accent); background: var(--accent-dim); }
 
 /* ---------- side panel ---------- */
 #panel {
@@ -220,6 +218,10 @@ html, body {
 .hint-fold[open] summary { margin-bottom: 4px; }
 
 .btn-row { display: flex; gap: 8px; }
+.source-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.source-row[hidden] { display: none; }
+.source-row span { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.source-row .seg { flex: 1; }
 .btn {
   flex: 1;
   height: 32px;
@@ -388,40 +390,6 @@ input[type="range"] { accent-color: var(--accent); }
 }
 .tl-tip[hidden] { display: none; }
 
-/* ---------- region 3D viewfinder frame ---------- */
-.region-frame3d-mask { position: absolute; inset: 0; z-index: 4; width: 100%; height: 100%; pointer-events: none; }
-.region-frame3d-mask[hidden], .region-frame3d[hidden] { display: none; }
-.region-frame3d {
-  position: absolute; z-index: 4; box-sizing: border-box;
-  border: 2px dashed #2dd4bf; pointer-events: none;
-  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.65));
-}
-.region-frame3d .corner {
-  position: absolute; width: 10px; height: 10px; box-sizing: border-box;
-  background: #fff; border: 2px solid #2dd4bf;
-}
-.region-frame3d .corner.nw { left: -6px; top: -6px; }
-.region-frame3d .corner.ne { right: -6px; top: -6px; }
-.region-frame3d .corner.se { right: -6px; bottom: -6px; }
-.region-frame3d .corner.sw { left: -6px; bottom: -6px; }
-.render-cover {
-  position: absolute; inset: 0; z-index: 7;
-  display: flex; align-items: center; justify-content: center;
-  background: rgba(5, 8, 12, 0.86);
-}
-.render-cover[hidden] { display: none; }
-.render-cover .box {
-  display: flex; flex-direction: column; align-items: center; gap: 14px;
-  max-width: 78%; padding: 22px 28px; border-radius: 10px;
-  border: 1px solid var(--line); background: var(--panel); color: var(--text); font-size: 13px;
-  text-align: center;
-}
-.render-cover .spinner {
-  width: 26px; height: 26px; border-radius: 50%;
-  border: 3px solid var(--accent); border-right-color: transparent;
-  animation: spin 0.8s linear infinite;
-}
-
 /* ---------- region video preview ---------- */
 .preview-overlay {
   position: absolute; inset: 0; z-index: 5;
@@ -473,69 +441,8 @@ input[type="range"] { accent-color: var(--accent); }
 }
 
 /* ---------- map overlays ---------- */
-#map-wrap { position: relative; min-width: 0; }
+#map-wrap { position: relative; min-width: 0; overflow: hidden; }
 #viewDiv { position: absolute; inset: 0; }
-#viewDiv .esri-ui { z-index: 4; }
-
-/* 3D swipe: the second SceneView renders the leading imagery clipped over the trailing main scene. */
-#swipe3d {
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-  pointer-events: none;
-  overflow: hidden;
-}
-#swipe3d[hidden], #swipe3d-divider[hidden] { display: none; }
-#swipe3d-leading {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-}
-#swipe3d-leading * { pointer-events: none !important; }
-#swipe3d-divider {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 50%;
-  z-index: 5;
-  width: 2px;
-  margin-left: -1px;
-  background: rgba(255, 255, 255, 0.88);
-  box-shadow: 0 0 6px rgba(0, 0, 0, 0.55);
-  cursor: ew-resize;
-  touch-action: none;
-}
-#swipe3d-divider::after {
-  content: "↔";
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  background: rgba(10, 14, 19, 0.9);
-  border: 1px solid rgba(255, 255, 255, 0.6);
-  color: #fff;
-  font-size: 14px;
-  line-height: 1;
-  pointer-events: none;
-}
-#swipe3d-divider.vertical {
-  top: 50%;
-  bottom: auto;
-  left: 0;
-  right: 0;
-  width: auto;
-  height: 2px;
-  margin-left: 0;
-  margin-top: -1px;
-  cursor: ns-resize;
-}
-#swipe3d-divider.vertical::after { content: "↕"; }
 
 .badge {
   position: absolute;
@@ -572,6 +479,80 @@ input[type="range"] { accent-color: var(--accent); }
 }
 .map-dock > * { pointer-events: auto; }
 
+.dim-toggle {
+  position: absolute;
+  top: 15px;
+  left: 62px;
+  z-index: 3;
+  background: rgba(10, 14, 19, 0.85);
+  border-color: rgba(255, 255, 255, 0.15);
+}
+.dim-toggle button { width: 44px; font-weight: 600; }
+/* The 3D frame: a rectangle on the screen; its outside is darkened by the shadow. */
+.screen-frame {
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+  border: 2px dashed rgba(45, 212, 191, 1);
+  box-shadow: 0 0 0 9999px rgba(5, 8, 12, 0.45);
+}
+/* Corner handles of the 3D frame: the only part of it that takes the pointer. */
+.screen-handle {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  margin: -6px 0 0 -6px;
+  box-sizing: border-box;
+  background: #fff;
+  border: 2px solid #2dd4bf;
+  border-radius: 2px;
+  pointer-events: auto;
+}
+.screen-handle[data-corner="tl"] { left: 0; top: 0; cursor: nwse-resize; }
+.screen-handle[data-corner="tr"] { left: 100%; top: 0; cursor: nesw-resize; }
+.screen-handle[data-corner="br"] { left: 100%; top: 100%; cursor: nwse-resize; }
+.screen-handle[data-corner="bl"] { left: 0; top: 100%; cursor: nesw-resize; }
+.rotate-ctl {
+  position: absolute;
+  top: 15px;
+  left: 170px;
+  z-index: 3;
+  display: flex;
+  overflow: hidden;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  background: rgba(10, 14, 19, 0.85);
+}
+.rotate-ctl button {
+  height: 30px;
+  min-width: 34px;
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+.rotate-ctl button + button { border-left: 1px solid rgba(255, 255, 255, 0.15); }
+.rotate-ctl button:hover { background: rgba(255, 255, 255, 0.08); }
+.rotate-ctl .rotate-north { min-width: 56px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.terrain-ctl {
+  position: absolute;
+  top: 54px;
+  left: 62px;
+  z-index: 3;
+  display: none;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  background: rgba(10, 14, 19, 0.85);
+  font-size: 12px;
+}
+#map-wrap.is-3d .terrain-ctl { display: flex; }
+.terrain-ctl input[type="range"] { width: 120px; accent-color: #2dd4bf; }
+.terrain-ctl strong { min-width: 40px; text-align: right; font-variant-numeric: tabular-nums; }
 .dock-right {
   display: flex;
   flex-direction: column;
@@ -597,16 +578,6 @@ input[type="range"] { accent-color: var(--accent); }
 }
 .map-toggles label { cursor: pointer; white-space: nowrap; }
 .map-toggles input { accent-color: var(--accent); vertical-align: -2px; }
-.map-toggles .terrain-exag {
-  display: flex; flex-direction: column; gap: 2px; min-width: 112px;
-  padding-top: 6px; border-top: 1px solid rgba(255, 255, 255, 0.12);
-  white-space: nowrap;
-}
-.map-toggles .terrain-exag[hidden] { display: none; }
-.map-toggles .terrain-exag strong { color: var(--accent); font-weight: 600; font-variant-numeric: tabular-nums; }
-.map-toggles .terrain-exag input[type="range"] {
-  width: 100%; height: 16px; margin: 0; cursor: pointer; vertical-align: middle;
-}
 
 /* ---------- capture footprint legend ---------- */
 .legend {

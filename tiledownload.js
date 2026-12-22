@@ -1,6 +1,6 @@
 // Stitches the Wayback tiles covering an area into one georeferenced GeoTIFF.
 
-import { tileUrl } from "./wayback.js";
+import { tileUrl, fetchTile } from "./wayback.js";
 import { createGeoTiff } from "./geotiff.js";
 
 const ORIGIN = 20037508.342789244;
@@ -47,7 +47,7 @@ export function pixelGrid(extent, level) {
 /** Draws tile (row, col) of `level` into a 256x256 context, magnifying an ancestor if needed. */
 async function drawTile(ctx, release, level, row, col, signal) {
   for (let up = 0; up <= MAX_ANCESTORS && up <= level; up++) {
-    const res = await fetch(tileUrl(release, level - up, row >> up, col >> up), { signal });
+    const res = await fetchTile(tileUrl(release, level - up, row >> up, col >> up), { signal });
     if (!res.ok) continue;
     const bitmap = await createImageBitmap(await res.blob());
     const part = TILE / 2 ** up;

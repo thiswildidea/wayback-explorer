@@ -1,45 +1,36 @@
 // Builds time-lapse videos of an area from Wayback tiles, independent of the map view's size.
 
-import { tileUrl } from "./wayback.js";
+import { tileUrl, fetchTile } from "./wayback.js";
 
 const ORIGIN = 20037508.342789244;
 const TILE = 256;
 const MAX_LEVEL = 19;
 // Beyond the imagery's deepest level the tile is missing; magnify an ancestor instead, up to this many levels.
 const MAX_ANCESTORS = 5;
+const ATTRIBUTION = "Esri World Imagery Wayback · Esri, Maxar, Earthstar Geographics";
 
 function toPixel(x, y, level) {
   const scale = (TILE * 2 ** level) / (2 * ORIGIN);
   return [(x + ORIGIN) * scale, (ORIGIN - y) * scale];
 }
 
-/** Smallest zoom level at which a map length is at least `height` pixels tall, so frames are never upscaled. */
-export function chooseLevelForHeight(mapHeight, height) {
-  const heightAtZero = (mapHeight * TILE) / (2 * ORIGIN);
+/** Smallest zoom level at which the extent is at least `height` pixels tall, so frames are never upscaled. */
+export function chooseLevel(extent, height) {
+  const heightAtZero = ((extent.ymax - extent.ymin) * TILE) / (2 * ORIGIN);
   return Math.max(0, Math.min(MAX_LEVEL, Math.ceil(Math.log2(height / heightAtZero))));
 }
 
-/** Same, for a north-up extent. */
-export function chooseLevel(extent, height) {
-  return chooseLevelForHeight(extent.ymax - extent.ymin, height);
-}
-
-// A stalled tile must not block the whole video render; fall back to an ancestor tile instead.
-const TILE_TIMEOUT_MS = 15000;
-
 async function loadTile(url, signal) {
-  let tileSignal = signal;
-  if (typeof AbortSignal.timeout === "function") {
-    const timeout = AbortSignal.timeout(TILE_TIMEOUT_MS);
-    tileSignal = signal && typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeout]) : timeout;
-  }
-  const res = await fetch(url, { signal: tileSignal });
+  const res = await fetchTile(url, { signal });
   if (!res.ok) return null;
   return createImageBitmap(await res.blob());
 }
 
-/** Paints one release over a north-up `extent` onto an OffscreenCanvas of `width` x `height`. */
-async function paintNorthUp(release, extent, level, width, height, signal) {
+/**
+ * Draws one release's tiles over `extent`, stretched to a canvas of `width` x `height`.
+ * @returns {Promise<OffscreenCanvas>}
+ */
+async function drawTiles(release, extent, level, width, height, signal) {
   const [px0, py0] = toPixel(extent.xmin, extent.ymax, level);
   const [px1, py1] = toPixel(extent.xmax, extent.ymin, level);
   const sx = width / (px1 - px0);
@@ -95,73 +86,55 @@ async function paintNorthUp(release, extent, level, width, height, signal) {
   return canvas;
 }
 
-const normAngle = (deg) => ((deg % 360) + 360) % 360;
-
-/** Corners of a screen-aligned frame (NW, NE, SE, SW) in map coordinates. */
-function frameCorners(frame) {
-  const rad = (normAngle(frame.rotation ?? 0) * Math.PI) / 180;
-  const ux = Math.cos(rad);
-  const uy = Math.sin(rad);
-  const vx = Math.sin(rad);
-  const vy = -Math.cos(rad);
-  const hw = frame.width / 2;
-  const hh = frame.height / 2;
-  return [
-    [frame.cx - ux * hw - vx * hh, frame.cy - uy * hw - vy * hh],
-    [frame.cx + ux * hw - vx * hh, frame.cy + uy * hw - vy * hh],
-    [frame.cx + ux * hw + vx * hh, frame.cy + uy * hw + vy * hh],
-    [frame.cx - ux * hw + vx * hh, frame.cy - uy * hw + vy * hh],
-  ];
-}
-
 /**
- * Renders one release over a frame into a JPEG of `width` x `height`.
- * `frame = { cx, cy, width, height, rotation }`: width/height are map-unit sizes along the frame's
- * screen-right / screen-down axes, and `rotation` is the clockwise north offset (like MapView.rotation).
- * When rotation is non-zero the north-up tiles are rotated to match the frame's on-screen orientation.
+ * Renders one release into a JPEG of `width` x `height`.
+ * Without `frame`, `extent` is the picture. With a rotated `frame` ({cx, cy, u, v, hw, hh}, map units; u and v
+ * are the screen's right and up directions), `extent` is the frame's bounding box: its tiles are drawn first,
+ * then the frame's own rectangle is turned to the screen direction and cut out.
  * @returns {Promise<Blob>}
  */
-export async function renderFrame(release, frame, level, width, height, signal) {
-  const rotation = normAngle(frame.rotation ?? 0);
-  if (rotation < 0.01) {
-    const extent = {
-      xmin: frame.cx - frame.width / 2,
-      xmax: frame.cx + frame.width / 2,
-      ymin: frame.cy - frame.height / 2,
-      ymax: frame.cy + frame.height / 2,
-    };
-    const canvas = await paintNorthUp(release, extent, level, width, height, signal);
+export async function renderFrame(release, extent, level, width, height, signal, frame = null) {
+  // Only a frame whose right is due east is north-up; a half turn (u = [-1, 0]) must still be turned.
+  if (!frame || (Math.abs(frame.u[1]) < 1e-9 && frame.u[0] > 0)) {
+    const canvas = await drawTiles(release, extent, level, width, height, signal);
     return canvas.convertToBlob({ type: "image/jpeg", quality: 0.92 });
   }
-
-  const corners = frameCorners(frame);
-  const xs = corners.map((p) => p[0]);
-  const ys = corners.map((p) => p[1]);
-  const bbox = { xmin: Math.min(...xs), xmax: Math.max(...xs), ymin: Math.min(...ys), ymax: Math.max(...ys) };
-  const rad = (rotation * Math.PI) / 180;
-  const ux = Math.cos(rad);
-  const uy = Math.sin(rad);
-  const vx = Math.sin(rad);
-  const vy = -Math.cos(rad);
-  const mapPerPixel = frame.height / height;
-  // North-up intermediate covering the rotated frame's bounding box at the same map resolution.
-  const bw = Math.max(1, Math.ceil((bbox.xmax - bbox.xmin) / mapPerPixel));
-  const bh = Math.max(1, Math.ceil((bbox.ymax - bbox.ymin) / mapPerPixel));
-  const north = await paintNorthUp(release, bbox, level, bw, bh, signal);
-  const rx = (bbox.xmax - bbox.xmin) / bw;
-  const ry = (bbox.ymax - bbox.ymin) / bh;
+  // Map units per output pixel, across and down; the tile canvas keeps the same scale over the bounding box.
+  const kx = (2 * frame.hw) / width;
+  const ky = (2 * frame.hh) / height;
+  const bw = Math.max(1, Math.round((extent.xmax - extent.xmin) / kx));
+  const bh = Math.max(1, Math.round((extent.ymax - extent.ymin) / ky));
+  const tiles = await drawTiles(release, extent, level, bw, bh, signal);
 
   const out = new OffscreenCanvas(width, height);
   const ctx = out.getContext("2d");
   ctx.fillStyle = "#000";
   ctx.fillRect(0, 0, width, height);
-  ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "high";
-  // Map tile pixels (north-up canvas) -> screen-aligned, rotated output pixels.
-  const ox = width / 2 + ((bbox.xmin - frame.cx) * ux + (bbox.ymax - frame.cy) * uy) / mapPerPixel;
-  const oy = height / 2 + ((bbox.xmin - frame.cx) * vx + (bbox.ymax - frame.cy) * vy) / mapPerPixel;
-  ctx.setTransform((rx * ux) / mapPerPixel, (rx * vx) / mapPerPixel, (-ry * uy) / mapPerPixel, (-ry * vy) / mapPerPixel, ox, oy);
-  ctx.drawImage(north, 0, 0);
+  // Output pixel (px, py) -> tile pixel. Both are affine, so three sample points give the whole transform.
+  const toTile = (px, py) => {
+    const mx = frame.cx + frame.u[0] * (px * kx - frame.hw) + frame.v[0] * (frame.hh - py * ky);
+    const my = frame.cy + frame.u[1] * (px * kx - frame.hw) + frame.v[1] * (frame.hh - py * ky);
+    return [
+      ((mx - extent.xmin) / (extent.xmax - extent.xmin)) * bw,
+      ((extent.ymax - my) / (extent.ymax - extent.ymin)) * bh,
+    ];
+  };
+  const [x0, y0] = toTile(0, 0);
+  const [x1, y1] = toTile(1, 0);
+  const [x2, y2] = toTile(0, 1);
+  const a = x1 - x0;
+  const b = y1 - y0;
+  const c = x2 - x0;
+  const d = y2 - y0;
+  const det = a * d - b * c;
+  // Tile -> output is the inverse of output -> tile: the 2x2 inverse of [[a, c], [b, d]] plus the offset.
+  const i00 = d / det;
+  const i01 = -c / det;
+  const i10 = -b / det;
+  const i11 = a / det;
+  ctx.setTransform(i00, i10, i01, i11, -(i00 * x0 + i01 * y0), -(i10 * x0 + i11 * y0));
+  ctx.drawImage(tiles, 0, 0);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   return out.convertToBlob({ type: "image/jpeg", quality: 0.92 });
 }
@@ -212,7 +185,7 @@ function roundedRect(ctx, x, y, w, h, r) {
 /** Placeholders a card template can use. */
 export const CARD_PLACEHOLDERS = ["标题", "副标题", "起止日期", "起始日期", "结束日期", "期数", "制作者"];
 export const DEFAULT_INTRO_TEXT = "{标题}\n{副标题}\n{起止日期}\n共 {期数} 期影像";
-export const DEFAULT_OUTRO_TEXT = "{标题}\n制作：{制作者}";
+export const DEFAULT_OUTRO_TEXT = "{标题}\n制作：{制作者}\n影像来源：Esri World Imagery Wayback";
 
 /** @returns {VideoOverlay} */
 export function defaultOverlay() {
@@ -529,6 +502,16 @@ function drawCustomTitles(ctx, area, overlay) {
 
 const DEFAULT_FONT = '"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif';
 
+function drawAttribution(ctx, area) {
+  const { u, x0, x1, y1 } = area;
+  ctx.font = `${Math.round(18 * u)}px "Segoe UI", sans-serif`;
+  ctx.fillStyle = "rgba(255,255,255,0.7)";
+  ctx.textAlign = "right";
+  ctx.textBaseline = "bottom";
+  ctx.fillText(ATTRIBUTION, x1, y1, x1 - x0);
+  ctx.textAlign = "left";
+}
+
 function niceDistance(maxMeters) {
   const pow = 10 ** Math.floor(Math.log10(maxMeters));
   let best = pow;
@@ -536,19 +519,17 @@ function niceDistance(maxMeters) {
   return best;
 }
 
-/** North arrow in the top-right corner of the safe area, and a scale bar whose baseline is at `y`. */
-function drawMapDecor(ctx, area, metersPerPixel, y, rotation = 0) {
+/**
+ * North arrow in the top-right corner of the safe area, turned by the camera `heading` in degrees,
+ * and a scale bar whose baseline is at `y` when `metersPerPixel` is known.
+ */
+function drawMapDecor(ctx, area, metersPerPixel, y, heading = 0) {
   const { width } = ctx.canvas;
   const { u } = area;
-  const cx = area.x1 - 32 * u;
-  const cy = area.y0 + 24 * u;
   const r = 22 * u;
-  const rad = (normAngle(rotation) * Math.PI) / 180;
   ctx.save();
-  // The arrow turns with the video's map orientation; the "N" stays upright just beyond its tip.
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.rotate(rad);
+  ctx.translate(area.x1 - 32 * u, area.y0 + 24 * u);
+  ctx.rotate((-heading * Math.PI) / 180);
   ctx.shadowColor = "rgba(0,0,0,0.6)";
   ctx.shadowBlur = 4 * u;
   ctx.fillStyle = "#ffffff";
@@ -565,14 +546,12 @@ function drawMapDecor(ctx, area, metersPerPixel, y, rotation = 0) {
   ctx.lineTo(0, r * 0.35);
   ctx.closePath();
   ctx.fill();
-  ctx.restore();
-  ctx.shadowColor = "rgba(0,0,0,0.6)";
-  ctx.shadowBlur = 4 * u;
   ctx.fillStyle = "#ffffff";
   ctx.font = `700 ${Math.round(20 * u)}px "Segoe UI", sans-serif`;
   ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillText("N", cx + Math.sin(rad) * (r + 12 * u), cy - Math.cos(rad) * (r + 12 * u));
+  ctx.textBaseline = "bottom";
+  ctx.fillText("N", 0, -r - 4 * u);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
 
   if (metersPerPixel > 0) {
     const meters = niceDistance(metersPerPixel * Math.min(width * 0.22, (area.x1 - area.x0) * 0.4));
@@ -609,21 +588,10 @@ export const DATE_FORMATS = {
   cnMonth: "2025年2月",
 };
 
-/** Screen positions of the date badge; keys are row (t/b) + column (l/c/r). */
-export const DATE_POSITIONS = {
-  tl: "左上",
-  tc: "上中",
-  tr: "右上",
-  bl: "左下",
-  bc: "下中",
-  br: "右下",
-};
-
 /**
  * @typedef {Object} DateStyle
  * @property {keyof DATE_LAYOUTS} layout
  * @property {keyof DATE_FORMATS} format
- * @property {keyof DATE_POSITIONS} [pos]  screen position of the badge, default bottom centre
  * @property {string} label    text above the date; blank hides it
  * @property {string} color    #rrggbb, for the layouts that colour the date
  * @property {string} font
@@ -634,7 +602,6 @@ export const DATE_POSITIONS = {
 export const DEFAULT_DATE_STYLE = {
   layout: "card",
   format: "dash",
-  pos: "bc",
   label: "拍摄日期",
   color: "#ffffff",
   font: DEFAULT_FONT,
@@ -668,23 +635,9 @@ function drawDateBadge(ctx, area, isoDate, overlay, bottom) {
   const { u, cx } = area;
   const style = { ...DEFAULT_DATE_STYLE, ...overlay.date };
   const layout = DATE_LAYOUTS[style.layout] ? style.layout : "card";
-  const pos = DATE_POSITIONS[style.pos] ? style.pos : "bc";
   const date = formatDate(isoDate, style.format);
   const label = style.label?.trim() ?? "";
   const author = overlay.author?.trim() ? `制作：${overlay.author.trim()}` : "";
-  // Centre-x and bottom-y of the badge at the chosen screen position. Top rows hang the badge just
-  // inside the safe area's top edge; left/right columns keep a small inset and the badge is clamped
-  // so it never leaves the safe area.
-  const place = (w, h) => {
-    const inset = 20 * u;
-    const x =
-      pos.endsWith("l")
-        ? Math.min(area.x0 + inset + w / 2, area.x1 - w / 2)
-        : pos.endsWith("r")
-          ? Math.max(area.x1 - inset - w / 2, area.x0 + w / 2)
-          : cx;
-    return { x, bottom: pos.startsWith("t") ? area.y0 + inset + h : bottom };
-  };
   const maxWidth = area.x1 - area.x0;
   const s = style.size * u;
   const textFont = (size, weight = 400, font = DEFAULT_FONT) => `${weight} ${Math.round(size)}px ${font}`;
@@ -722,32 +675,25 @@ function drawDateBadge(ctx, area, isoDate, overlay, bottom) {
       const dateW = measure(date, textFont(dateSize, dateWeight, style.font));
       const h = Math.max(dateSize * 1.5, 60 * u);
       const w = labelW + gap + dateW + 56 * u;
-      const p = place(w, h);
-      const top = p.bottom - h - (author ? 36 * u : 0);
+      const top = bottom - h - (author ? 36 * u : 0);
       ctx.fillStyle = "rgba(10,14,19,0.75)";
-      roundedRect(ctx, p.x - w / 2, top, w, h, h / 2);
-      const x0 = p.x - w / 2 + 28 * u;
+      roundedRect(ctx, cx - w / 2, top, w, h, h / 2);
+      const x0 = cx - w / 2 + 28 * u;
       if (label) plainText(label, x0, top + (h - labelSize * 0.85) / 2, labelSize * 0.85, "rgba(255,255,255,0.72)", { align: "left" });
       styledDate(date, top + (h - dateSize) / 2, dateSize, x0 + labelW + gap + dateW / 2);
-      if (author) plainText(author, p.x, top + h + 8 * u, authorSize, "rgba(255,255,255,0.9)", { shadow: true });
+      if (author) plainText(author, cx, top + h + 8 * u, authorSize, "rgba(255,255,255,0.9)", { shadow: true });
       break;
     }
     case "plain": {
       const dateSize = s * 1.2;
-      const w = Math.max(
-        measure(date, textFont(dateSize, dateWeight, style.font)),
-        label ? measure(label, textFont(labelSize)) : 0,
-        author ? measure(author, textFont(authorSize)) : 0,
-      );
       const h = (label ? labelSize * 1.3 : 0) + dateSize * 1.25 + (author ? authorSize * 1.4 : 0);
-      const p = place(w, h);
-      let top = p.bottom - h;
+      let top = bottom - h;
       if (label) {
-        plainText(label, p.x, top, labelSize, "rgba(255,255,255,0.9)", { shadow: true });
+        plainText(label, cx, top, labelSize, "rgba(255,255,255,0.9)", { shadow: true });
         top += labelSize * 1.3;
       }
-      styledDate(date, top, dateSize, p.x);
-      if (author) plainText(author, p.x, top + dateSize * 1.25, authorSize, "rgba(255,255,255,0.9)", { shadow: true });
+      styledDate(date, top, dateSize);
+      if (author) plainText(author, cx, top + dateSize * 1.25, authorSize, "rgba(255,255,255,0.9)", { shadow: true });
       break;
     }
     case "calendar": {
@@ -759,22 +705,21 @@ function drawDateBadge(ctx, area, isoDate, overlay, bottom) {
       const bodyH = bodySize * 1.4 + (label ? 34 * u : 12 * u);
       const w = Math.max(measure(body, textFont(bodySize, 800)) + 64 * u, 240 * u);
       const h = headH + bodyH;
-      const p = place(w, h);
-      const top = p.bottom - h - (author ? 36 * u : 0);
+      const top = bottom - h - (author ? 36 * u : 0);
       ctx.shadowColor = "rgba(0,0,0,0.45)";
       ctx.shadowBlur = 12 * u;
       ctx.shadowOffsetY = 4 * u;
       ctx.fillStyle = "#ffffff";
-      roundedRect(ctx, p.x - w / 2, top, w, h, 14 * u);
+      roundedRect(ctx, cx - w / 2, top, w, h, 14 * u);
       ctx.shadowColor = "transparent";
       ctx.fillStyle = "#e53935";
       ctx.beginPath();
-      ctx.roundRect(p.x - w / 2, top, w, headH, [14 * u, 14 * u, 0, 0]);
+      ctx.roundRect(cx - w / 2, top, w, headH, [14 * u, 14 * u, 0, 0]);
       ctx.fill();
-      plainText(head, p.x, top + (headH - 28 * u) / 2, 28 * u, "#ffffff", { weight: 700 });
-      if (body) plainText(body, p.x, top + headH + bodySize * 0.2, bodySize, "#222222", { weight: 800 });
-      if (label) plainText(label, p.x, top + headH + bodySize * 1.4, 20 * u, "#888888");
-      if (author) plainText(author, p.x, top + h + 8 * u, authorSize, "rgba(255,255,255,0.9)", { shadow: true });
+      plainText(head, cx, top + (headH - 28 * u) / 2, 28 * u, "#ffffff", { weight: 700 });
+      if (body) plainText(body, cx, top + headH + bodySize * 0.2, bodySize, "#222222", { weight: 800 });
+      if (label) plainText(label, cx, top + headH + bodySize * 1.4, 20 * u, "#888888");
+      if (author) plainText(author, cx, top + h + 8 * u, authorSize, "rgba(255,255,255,0.9)", { shadow: true });
       break;
     }
     case "stamp": {
@@ -783,9 +728,8 @@ function drawDateBadge(ctx, area, isoDate, overlay, bottom) {
       const labelH = label ? labelSize * 1.2 : 0;
       const w = Math.max(measure(date, textFont(dateSize, 800)), label ? measure(label, textFont(labelSize)) : 0) + 56 * u;
       const h = labelH + dateSize * 1.3 + 32 * u;
-      const p = place(w, h);
-      const top = p.bottom - h - (author ? 40 * u : 0);
-      ctx.translate(p.x, top + h / 2);
+      const top = bottom - h - (author ? 40 * u : 0);
+      ctx.translate(cx, top + h / 2);
       ctx.rotate((-5 * Math.PI) / 180);
       ctx.fillStyle = "rgba(255,255,255,0.12)";
       ctx.fillRect(-w / 2, -h / 2, w, h);
@@ -797,7 +741,7 @@ function drawDateBadge(ctx, area, isoDate, overlay, bottom) {
       if (label) plainText(label, 0, -h / 2 + 18 * u, labelSize, red, { weight: 700 });
       plainText(date, 0, -h / 2 + 16 * u + labelH, dateSize, red, { weight: 800 });
       ctx.setTransform(1, 0, 0, 1, 0, 0);
-      if (author) plainText(author, p.x, top + h + 12 * u, authorSize, "rgba(255,255,255,0.9)", { shadow: true });
+      if (author) plainText(author, cx, top + h + 12 * u, authorSize, "rgba(255,255,255,0.9)", { shadow: true });
       break;
     }
     case "digital": {
@@ -808,20 +752,19 @@ function drawDateBadge(ctx, area, isoDate, overlay, bottom) {
       const authorH = author ? authorSize * 1.5 : 0;
       const w = Math.max(measure(date, textFont(dateSize, 700, mono)), label ? measure(label, textFont(labelSize)) : 0) + 56 * u;
       const h = labelH + dateSize * 1.3 + authorH + 24 * u;
-      const p = place(w, h);
-      const top = p.bottom - h;
+      const top = bottom - h;
       ctx.fillStyle = "rgba(0,0,0,0.85)";
       ctx.strokeStyle = "rgba(57,255,20,0.6)";
       ctx.lineWidth = 2 * u;
-      roundedRect(ctx, p.x - w / 2, top, w, h, 10 * u);
-      ctx.strokeRect(p.x - w / 2 + 4 * u, top + 4 * u, w - 8 * u, h - 8 * u);
-      if (label) plainText(label, p.x, top + 14 * u, labelSize * 0.85, "rgba(57,255,20,0.7)");
+      roundedRect(ctx, cx - w / 2, top, w, h, 10 * u);
+      ctx.strokeRect(cx - w / 2 + 4 * u, top + 4 * u, w - 8 * u, h - 8 * u);
+      if (label) plainText(label, cx, top + 14 * u, labelSize * 0.85, "rgba(57,255,20,0.7)");
       ctx.save();
       ctx.shadowColor = green;
       ctx.shadowBlur = 14 * u;
-      plainText(date, p.x, top + 12 * u + labelH, dateSize, green, { weight: 700, font: mono });
+      plainText(date, cx, top + 12 * u + labelH, dateSize, green, { weight: 700, font: mono });
       ctx.restore();
-      if (author) plainText(author, p.x, top + 12 * u + labelH + dateSize * 1.3, authorSize, "rgba(57,255,20,0.75)");
+      if (author) plainText(author, cx, top + 12 * u + labelH + dateSize * 1.3, authorSize, "rgba(57,255,20,0.75)");
       break;
     }
     default: {
@@ -831,9 +774,8 @@ function drawDateBadge(ctx, area, isoDate, overlay, bottom) {
       const dateW = measure(date, textFont(s, dateWeight, style.font));
       const w = Math.max(dateW, label ? measure(label, textFont(labelSize)) : 0, author ? measure(author, textFont(authorSize)) : 0) + 48 * u + accent;
       const h = labelH + s * 1.15 + (author ? 40 * u : 0) + 10 * u;
-      const p = place(w, h);
-      const top = p.bottom - h;
-      const left = p.x - w / 2;
+      const top = bottom - h;
+      const left = cx - w / 2;
       if (layout === "glass") {
         ctx.shadowColor = "rgba(0,0,0,0.35)";
         ctx.shadowBlur = 16 * u;
@@ -855,7 +797,7 @@ function drawDateBadge(ctx, area, isoDate, overlay, bottom) {
           ctx.fill();
         }
       }
-      const textCx = p.x + accent / 2;
+      const textCx = cx + accent / 2;
       const labelColor = layout === "glass" ? "rgba(255,255,255,0.88)" : "rgba(255,255,255,0.72)";
       if (label) plainText(label, textCx, top + 16 * u, labelSize, labelColor);
       styledDate(date, top + labelH, s, textCx);
@@ -870,6 +812,7 @@ function drawDateBadge(ctx, area, isoDate, overlay, bottom) {
  * @property {boolean} [compass]       draw the north arrow and scale bar
  * @property {number} [metersPerPixel] ground distance of one output pixel at scale 1
  * @property {number} [scale]          current magnification of the picture (Ken Burns)
+ * @property {number} [heading]        camera heading in degrees (3D orbit), turns the north arrow
  */
 
 function drawOverlay(ctx, frame, progress, frames, overlay = defaultOverlay(), decor = {}) {
@@ -907,7 +850,8 @@ function drawOverlay(ctx, frame, progress, frames, overlay = defaultOverlay(), d
   ctx.fillText(frames.at(-1).captureDate.slice(0, 4), barX1, barY + 16 * u);
   ctx.textAlign = "left";
 
-  if (decor.compass) drawMapDecor(ctx, area, decor.metersPerPixel / (decor.scale ?? 1), barTop - 28 * u, decor.rotation ?? 0);
+  if (decor.compass) drawMapDecor(ctx, area, decor.metersPerPixel / (decor.scale ?? 1), barTop - 28 * u, decor.heading);
+  drawAttribution(ctx, area);
 }
 
 /** @typedef {'crossfade'|'fade'|'pageFlip'|'slide'|'wipe'|'zoom'} TransitionKind */
@@ -1152,15 +1096,52 @@ function withCards(ctx, bodyTotal, opts, drawBody, first, last, count, overlay) 
 
 // ------------------------------------------------------------ players
 
-/** Runs `drawAt(t)` every animation frame for `total` ms once `prepare` has resolved. */
-function startPlayer(prepare, total, drawAt, cleanup) {
+const RECORD_FPS = 30;
+
+/**
+ * Calls `onTick` every 1/RECORD_FPS s from a worker. A hidden tab stops animation frames, but a worker's timer
+ * keeps going, so a recording keeps moving while the page is in the background.
+ * @returns {() => void} stops the timer
+ */
+function paceFrames(onTick) {
+  const source = `setInterval(() => postMessage(0), ${1000 / RECORD_FPS});`;
+  const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+  const worker = new Worker(url);
+  worker.onmessage = onTick;
+  return () => {
+    worker.terminate();
+    URL.revokeObjectURL(url);
+  };
+}
+
+/**
+ * Runs `drawAt(t)` for `total` ms once `prepare` has resolved: every animation frame for the preview. A recording
+ * (`opts.recording`) instead steps the clock by frames, paced by a worker, and hands each picture to the recorder.
+ */
+function startPlayer(prepare, total, drawAt, cleanup, opts = {}) {
   let stopped = false;
   let rafId = 0;
+  let stopPacer = () => {};
   let finish = () => {};
   const done = (async () => {
     try {
       await prepare();
       if (stopped) return;
+      if (opts.recording) {
+        await new Promise((resolve) => {
+          finish = resolve;
+          let t = 0;
+          stopPacer = paceFrames(() => {
+            if (stopped) return resolve();
+            const at = Math.min(t, total);
+            drawAt(at);
+            opts.recording.onFrame();
+            if (at >= total) return resolve();
+            t += 1000 / RECORD_FPS;
+          });
+        });
+        return;
+      }
       const start = performance.now();
       await new Promise((resolve) => {
         finish = resolve;
@@ -1174,6 +1155,7 @@ function startPlayer(prepare, total, drawAt, cleanup) {
         tick();
       });
     } finally {
+      stopPacer();
       cleanup();
     }
   })();
@@ -1191,7 +1173,10 @@ const KEN_BURNS = 0.06;
 
 /**
  * @typedef {Object} PlayOptions
- * @property {'sequence'|'compare'} [kind]  time-lapse of every frame, or a before/after swipe of the first and last
+ * @property {'sequence'|'compare'|'orbit'} [kind]  time-lapse of every frame, a before/after swipe of the first
+ *   and last, or a 3D orbit played from captured `shots`
+ * @property {import("./orbitvideo.js").OrbitShot[]} [shots]  orbit only
+ * @property {number} [fps]           orbit only: shots per second
  * @property {number} holdMs
  * @property {number} fadeMs
  * @property {number} [endHoldMs]    extra hold on the first and last frame
@@ -1203,8 +1188,8 @@ const KEN_BURNS = 0.06;
  * @property {boolean} [kenBurns]    slow zoom while each frame is on screen
  * @property {boolean} [compass]     north arrow and scale bar
  * @property {boolean} [preview]     on-screen preview, where the safe-area guide may be drawn
- * @property {number} [metersPerPixel]
- * @property {number} [rotation]     clockwise north offset (degrees) of the frame, rotates the north arrow
+ * @property {number} [metersPerPixel]  0 hides the scale bar
+ * @property {number} [heading]      camera heading in degrees for the north arrow, when every frame shares one
  * @property {VideoOverlay | (() => VideoOverlay)} [overlay]  a function is read on every frame, so edits show live
  * @property {(i: number, n: number) => void} [onProgress]
  */
@@ -1217,6 +1202,7 @@ const KEN_BURNS = 0.06;
  * @returns {{done: Promise<void>, stop: () => void}}
  */
 export function playVideo(canvas, frames, opts) {
+  if (opts.kind === "orbit") return playOrbit(canvas, frames, opts);
   return opts.kind === "compare" ? playCompare(canvas, frames, opts) : playSequence(canvas, frames, opts);
 }
 
@@ -1276,8 +1262,8 @@ function playSequence(canvas, frames, opts) {
     drawOverlay(ctx, showNext ? frames[i + 1] : frames[i], (i + fade) / Math.max(1, n - 1), frames, resolveOverlay(overlay), {
       compass: opts.compass,
       metersPerPixel: opts.metersPerPixel,
-      rotation: opts.rotation,
       scale: showNext ? sNext : sCur,
+      heading: opts.heading,
     });
   };
 
@@ -1291,6 +1277,7 @@ function playSequence(canvas, frames, opts) {
     total,
     drawAt,
     () => release(Infinity),
+    opts,
   );
 }
 
@@ -1389,7 +1376,8 @@ function playCompare(canvas, frames, opts) {
       ctx.fillText(`制作：${current.author.trim()}`, area.cx, pillY + 60 * u, area.x1 - area.x0);
       ctx.textAlign = "left";
     }
-    if (opts.compass) drawMapDecor(ctx, area, opts.metersPerPixel, pillY - 60 * u, opts.rotation ?? 0);
+    if (opts.compass) drawMapDecor(ctx, area, opts.metersPerPixel, pillY - 60 * u);
+    drawAttribution(ctx, area);
   };
 
   const { total, drawAt } = withCards(ctx, bodyTotal, opts, drawBody, before, after, 2, overlay);
@@ -1404,6 +1392,89 @@ function playCompare(canvas, frames, opts) {
       bmpBefore?.close();
       bmpAfter?.close();
     },
+    opts,
+  );
+}
+
+// Decoded orbit shots kept ahead of the one on screen.
+const ORBIT_LOOKAHEAD = 6;
+
+/**
+ * Plays captured 3D orbit shots in order. Where one release hands over to the next, the first
+ * `fadeMs` of the new release fade in over the last shot of the previous one.
+ */
+function playOrbit(canvas, frames, opts) {
+  const { shots, fps, fadeMs = 0, overlay = defaultOverlay() } = opts;
+  const ctx = canvas.getContext("2d");
+  const n = shots.length;
+  const shotMs = 1000 / fps;
+  const fadeShots = Math.round((fadeMs / 1000) * fps);
+  const firstShot = [];
+  shots.forEach((shot, i) => {
+    if (firstShot[shot.frame] === undefined) firstShot[shot.frame] = i;
+  });
+
+  const decoded = new Map(); // index -> {promise, bitmap}
+  const decode = (i) => {
+    if (i < 0 || i >= n) return null;
+    if (!decoded.has(i)) {
+      const entry = { bitmap: null };
+      entry.promise = createImageBitmap(shots[i].blob).then((b) => (entry.bitmap = b));
+      decoded.set(i, entry);
+    }
+    return decoded.get(i);
+  };
+  const release = (keep) => {
+    for (const [i, entry] of decoded) {
+      if (keep.has(i)) continue;
+      entry.promise.then((b) => b.close());
+      decoded.delete(i);
+    }
+  };
+
+  let lastIndex = -1;
+  let lastDrawn = null;
+  const drawBody = (tb) => {
+    const i = Math.min(n - 1, Math.floor(tb / shotMs));
+    const shot = shots[i];
+    const boundary = firstShot[shot.frame];
+    const fading = shot.frame > 0 && i - boundary < fadeShots;
+    if (i !== lastIndex) {
+      lastIndex = i;
+      opts.onProgress?.(shot.frame + 1, frames.length);
+      const keep = new Set([i, boundary - 1]);
+      for (let k = 1; k <= ORBIT_LOOKAHEAD; k++) keep.add(i + k);
+      if (lastDrawn !== null) keep.add(lastDrawn);
+      release(keep);
+      for (const k of keep) decode(k);
+    }
+    const { width, height } = canvas;
+    // Until a shot is decoded, keep showing the last one so the overlay never piles up on an old frame.
+    const current = decoded.get(i)?.bitmap ? i : lastDrawn;
+    if (current === null) return;
+    lastDrawn = current;
+    ctx.globalAlpha = 1;
+    if (fading && decoded.get(boundary - 1)?.bitmap) {
+      ctx.drawImage(decoded.get(boundary - 1).bitmap, 0, 0, width, height);
+      ctx.globalAlpha = (i - boundary + 1) / (fadeShots + 1);
+    }
+    ctx.drawImage(decoded.get(current).bitmap, 0, 0, width, height);
+    ctx.globalAlpha = 1;
+    drawOverlay(ctx, frames[shot.frame], n > 1 ? i / (n - 1) : 0, frames, resolveOverlay(overlay), {
+      compass: opts.compass,
+      heading: shot.heading,
+    });
+  };
+
+  const { total, drawAt } = withCards(ctx, n * shotMs, opts, drawBody, frames[0], frames.at(-1), frames.length, overlay);
+  return startPlayer(
+    async () => {
+      await Promise.all([0, 1, 2].map((i) => decode(i)?.promise));
+    },
+    total,
+    drawAt,
+    () => release(new Set()),
+    opts,
   );
 }
 
@@ -1420,12 +1491,16 @@ export async function recordVideo(frames, width, height, opts) {
   const mimeType = ["video/mp4;codecs=avc1", "video/webm;codecs=vp9", "video/webm"].find((t) =>
     MediaRecorder.isTypeSupported(t),
   );
-  const recorder = new MediaRecorder(canvas.captureStream(30), { mimeType, videoBitsPerSecond: 12_000_000 });
+  // No automatic capture: each picture is handed to the recorder when it is drawn, so a hidden tab cannot drop frames.
+  const stream = canvas.captureStream(0);
+  const track = stream.getVideoTracks()[0];
+  if (typeof track.requestFrame !== "function") throw new Error("当前浏览器不支持逐帧录制");
+  const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 12_000_000 });
   const chunks = [];
   recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
   const stopped = new Promise((resolve) => (recorder.onstop = resolve));
 
-  const player = playVideo(canvas, frames, opts);
+  const player = playVideo(canvas, frames, { ...opts, recording: { onFrame: () => track.requestFrame() } });
   recorder.start();
   await player.done;
   // Hold the final picture briefly so players do not cut the last frame short.

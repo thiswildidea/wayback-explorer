@@ -2,7 +2,7 @@
 
 import { captureChanges } from "./analysis.js";
 import {
-  chooseLevelForHeight,
+  chooseLevel,
   renderFrame,
   playVideo,
   recordVideo,
@@ -13,9 +13,9 @@ import {
   TEXT_EFFECTS,
   DATE_LAYOUTS,
   DATE_FORMATS,
-  DATE_POSITIONS,
   DEFAULT_DATE_STYLE,
 } from "./regionvideo.js";
+import { ORBIT_FPS, CAMERA_MOTIONS, screenArea } from "./orbitvideo.js";
 
 // Fonts that ship with Windows or Office; each falls back to a common font when missing.
 const FONTS = [
@@ -78,6 +78,9 @@ const GUIDE_GRAB_PX = 12;
 
 const RATIOS = { "9:16": [9, 16], "16:9": [16, 9], "1:1": [1, 1] };
 const MIN_DRAW_PX = 24;
+// How large the 3D frame may be made, as a multiple of its automatic size (it never leaves the view).
+const MIN_SCREEN_SCALE = 0.2;
+const MAX_SCREEN_SCALE = 1.1;
 // How close to a corner, in screen pixels, a drag resizes the frame instead of moving it.
 const HANDLE_PX = 14;
 const RENDER_WORKERS = 2;
@@ -105,26 +108,14 @@ const even = (n) => Math.round(n / 2) * 2;
  * @param {Object} ctx.sdk  { Graphic, Extent, Polygon, Point }
  * @param {ReturnType<import("./analysis.js").createRegionAnalyzer>} ctx.analyzer
  * @param {() => import("./wayback.js").Release[]} ctx.getReleases  newest first
- * @param {(release: import("./wayback.js").Release) => void} ctx.showRelease  displays a release on the map
- * @param {() => boolean} [ctx.is3D] 当前是否为三维 SceneView
- * @param {() => ({cx:number, cy:number, scale:number, heading:number, tilt:number}|null)} [ctx.capture3DCamera]
- * @param {(camera: Object) => Promise<void>} [ctx.goTo3DCamera]
- * @param {(options: Object) => Promise<Blob[]>} [ctx.render3DFrames] 用真实三维视角逐帧渲染影像
- * @param {(on: boolean) => Promise<void>} [ctx.set3D] 切换二维/三维视图（打开三维项目时用）
+ * @param {(release: import("./wayback.js").Release, focus?: {level: number, x: number, y: number}) => void} ctx.showRelease
+ *   displays a release on the map; `focus` zooms out to the frame's level around (x, y) if the map is closer in
+ * @param {(opts: Object) => Promise<import("./orbitvideo.js").OrbitShot[]>} ctx.captureOrbit  3D shots; see orbitvideo.js
+ * @param {() => number} ctx.terrainKey  changes whenever the 3D terrain looks different, so shots are taken again
+ * @param {() => number} ctx.turn  the map's turn in degrees clockwise from north-up: the 2D rotation, or the 3D
+ *   camera heading seen from above; frames stay upright on the screen for it
  */
-export function createRegionMode({
-  view,
-  layer,
-  sdk,
-  analyzer,
-  getReleases,
-  showRelease,
-  is3D = () => false,
-  capture3DCamera,
-  goTo3DCamera,
-  render3DFrames,
-  set3D,
-}) {
+export function createRegionMode({ view, layer, sdk, analyzer, getReleases, showRelease, captureOrbit, terrainKey, turn }) {
   const { Graphic, Extent, Polygon, Point } = sdk;
   const s = {
     ratio: "9:16",
@@ -134,15 +125,16 @@ export function createRegionMode({
     fadeMs: 800,
     endHoldMs: 1000,
     transition: "crossfade",
-    frame: null, // { cx, cy, width, height, rotation } in map units, orientation fixed at selection time
-    frame3d: null, // { nx, ny, nw, nh, camera, ring, extent, rotation, mpp }：三维里按屏幕比例框选
-    extent: null, // north-up bounding extent of `frame`, used by the tile analyzer
+    extent: null, // bounding box of the frame, for queries and the level
+    frame: null, // the frame itself: {cx, cy, u, v, hw, hh}, its sides along the screen (see frameAxes)
+    frame2d: null, // the 2D frame, set aside while the view is 3D (where the frame is a screen rectangle)
+    source: "screen", // in 3D, the frame analysis and preview follow: the screen rectangle ("screen") or the 2D frame ("map")
+    screenScale: 1, // the 3D frame's size, as a multiple of its automatic size (set by dragging its corners)
+    kindFromDim: false, // the kind was switched to 三维视角 by entering 3D, so it goes back to sequence on 2D
     pendingExcluded: null, // frames to leave unticked once a project's analysis finishes
     level: null,
     drawing: false,
-    active: false,
     abort: null,
-    renderAbort: null,
     frames: [], // ReleaseCaptures, oldest first
     excluded: new Set(),
     rendered: new Map(), // releaseNum -> JPEG blob for the current extent and size
@@ -150,12 +142,14 @@ export function createRegionMode({
     player: null,
     busy: false,
   };
-  const hasFrame = () => Boolean(is3D() ? s.frame3d : s.frame);
 
   function outputSize() {
     const [rw, rh] = RATIOS[s.ratio];
     return rw <= rh ? [s.res, even((s.res * rh) / rw)] : [even((s.res * rw) / rh), s.res];
   }
+
+  /** Identifies one frame: the same release can give several frames, one per level it has its own tiles at. */
+  const frameKey = (frame) => `${frame.release.releaseNum}@${frame.level}`;
 
   function setStatus(id, text, kind = "") {
     const el = $(id);
@@ -182,7 +176,6 @@ export function createRegionMode({
       date: {
         layout: $("date-layout").value,
         format: $("date-format").value,
-        pos: $("date-pos").value,
         label: $("date-label").value,
         color: $("date-color").value,
         font: $("date-font").value,
@@ -196,7 +189,6 @@ export function createRegionMode({
     const style = { ...DEFAULT_DATE_STYLE, ...date };
     $("date-layout").value = DATE_LAYOUTS[style.layout] ? style.layout : DEFAULT_DATE_STYLE.layout;
     $("date-format").value = DATE_FORMATS[style.format] ? style.format : DEFAULT_DATE_STYLE.format;
-    $("date-pos").value = DATE_POSITIONS[style.pos] ? style.pos : DEFAULT_DATE_STYLE.pos;
     $("date-label").value = style.label;
     $("date-color").value = style.color;
     $("date-font").value = style.font;
@@ -269,26 +261,28 @@ export function createRegionMode({
     refreshRangeLabels();
   }
 
+  /** Ground metres per output pixel across a 3D frame: its top and bottom edges averaged, at the frame's latitude. */
+  function metersPerPixel3d() {
+    const [w] = outputSize();
+    const c = frameCorners(s.frame);
+    const top = Math.hypot(c[1][0] - c[0][0], c[1][1] - c[0][1]);
+    const bottom = Math.hypot(c[2][0] - c[3][0], c[2][1] - c[3][1]);
+    const lat = Math.atan(Math.sinh(s.frame.cy / EARTH_RADIUS));
+    return (((top + bottom) / 2) * Math.cos(lat)) / w;
+  }
+
   function playOptions(onProgress) {
     const [w] = outputSize();
-    let metersPerPixel, rotation;
-    if (is3D() && s.frame3d) {
-      metersPerPixel = s.frame3d.mpp;
-      rotation = s.frame3d.rotation;
-    } else {
-      const frame = s.frame;
-      const lat = Math.atan(Math.sinh(frame.cy / EARTH_RADIUS));
-      metersPerPixel = (frame.width / w) * Math.cos(lat);
-      rotation = frame.rotation;
-    }
+    const lat = Math.atan(Math.sinh(s.frame.cy / EARTH_RADIUS));
     const opts = {
       kind: s.kind,
       holdMs: s.holdMs,
       fadeMs: s.fadeMs,
       endHoldMs: s.endHoldMs,
       transition: s.transition,
-      metersPerPixel,
-      rotation,
+      metersPerPixel: (frameWidth() * Math.cos(lat)) / w,
+      // The north arrow takes a camera heading (the direction the picture faces), the opposite of the map turn.
+      heading: -frameAngle(),
       introMs: Number($("card-intro-ms").value),
       outroMs: Number($("card-outro-ms").value),
       overlay: readOverlayFromUI,
@@ -301,61 +295,48 @@ export function createRegionMode({
   function setBusy(busy) {
     s.busy = busy;
     for (const id of ["region-draw", "region-clear", "region-export", "project-open", "project-save", "project-delete"]) $(id).disabled = busy;
-    for (const btn of document.querySelectorAll("#region-ratio button, #region-res button")) btn.disabled = busy;
+    updateDrawButton();
+    for (const btn of document.querySelectorAll("#region-ratio button, #region-res button, #region-source button")) btn.disabled = busy;
     $("region-preview").disabled = busy && !s.player;
     for (const btn of document.querySelectorAll(".mode-btn")) btn.disabled = busy && !s.player;
   }
 
-  // Covers the map while the 3D frames are rendered one by one from the real SceneView.
-  function setCover(text) {
-    const cover = $("region-render-cover");
-    if (!cover) return;
-    cover.hidden = false;
-    $("region-render-cover-text").textContent = text;
-  }
-  function setCoverText(text) {
-    const el = $("region-render-cover-text");
-    if (el) el.textContent = text;
-  }
-  function hideCover() {
-    const cover = $("region-render-cover");
-    if (cover) cover.hidden = true;
+  // ------------------------------------------------------------ drawing
+
+  function screenRect(origin, x, y) {
+    const [rw, rh] = RATIOS[s.ratio];
+    const dx = x - origin.x;
+    const dy = y - origin.y;
+    const h = Math.max(Math.abs(dy), (Math.abs(dx) * rh) / rw);
+    const w = (h * rw) / rh;
+    return { x: dx < 0 ? origin.x - w : origin.x, y: dy < 0 ? origin.y - h : origin.y, w, h };
   }
 
-  // ------------------------------------------------------------ frame geometry
-  // A frame is a rectangle aligned to the *screen* axes at a fixed map rotation:
-  // `width` runs along screen-right u, `height` along screen-down v (both in map units).
-
-  const normRotation = (deg) => ((deg % 360) + 360) % 360;
-  const FRAME_CORNER_SIGNS = [
-    [-1, -1],
-    [1, -1],
-    [1, 1],
-    [-1, 1],
-  ]; // NW, NE, SE, SW in the frame's own axes
-
-  function frameAxes(rotation) {
-    const rad = (normRotation(rotation) * Math.PI) / 180;
-    return { u: { x: Math.cos(rad), y: Math.sin(rad) }, v: { x: Math.sin(rad), y: -Math.cos(rad) } };
+  // A frame is a rectangle whose sides run along the screen, so it stays upright when the 2D map is rotated.
+  // Its centre, the screen's right (u) and up (v) directions in map units, and half its width and height
+  // along them define it. North-up frames (u = [1, 0]) are the common case and keep the old behaviour.
+  /**
+   * The screen's right and up directions on the map. They follow the shared turn of the map (2D rotation, or
+   * the 3D camera heading seen from above): the screen is turned clockwise by `turn` degrees from north-up.
+   * Web Mercator keeps bearings, so the directions are exact in both views.
+   */
+  function frameAxes() {
+    const t = (turn() * Math.PI) / 180;
+    return { u: [Math.cos(t), Math.sin(t)], v: [-Math.sin(t), Math.cos(t)] };
   }
 
-  function framePoint(frame, lx, ly) {
-    const { u, v } = frameAxes(frame.rotation);
-    return { x: frame.cx + u.x * lx + v.x * ly, y: frame.cy + u.y * lx + v.y * ly };
+  /** Corners of a frame in screen order: top-left, top-right, bottom-right, bottom-left (map points). */
+  function frameCorners(f) {
+    // A 3D frame is the ground under a screen rectangle, so its corners are kept as they were found.
+    if (f.corners) return f.corners;
+    const at = (a, b) => [f.cx + f.u[0] * a + f.v[0] * b, f.cy + f.u[1] * a + f.v[1] * b];
+    return [at(-f.hw, f.hh), at(f.hw, f.hh), at(f.hw, -f.hh), at(-f.hw, -f.hh)];
   }
 
-  /** Corners in screen order: NW, NE, SE, SW of the frame itself. */
-  function frameCorners(frame) {
-    const hw = frame.width / 2;
-    const hh = frame.height / 2;
-    return FRAME_CORNER_SIGNS.map(([sx, sy]) => framePoint(frame, sx * hw, sy * hh));
-  }
-
-  /** North-up bounding extent, used for tile analysis and fit-to-view. */
-  function frameBounds(frame) {
-    const corners = frameCorners(frame);
-    const xs = corners.map((p) => p.x);
-    const ys = corners.map((p) => p.y);
+  /** The frame's bounding box in Web Mercator: what the queries and the level work from. */
+  function frameBounds(f) {
+    const xs = frameCorners(f).map((p) => p[0]);
+    const ys = frameCorners(f).map((p) => p[1]);
     return new Extent({
       xmin: Math.min(...xs),
       ymin: Math.min(...ys),
@@ -365,225 +346,115 @@ export function createRegionMode({
     });
   }
 
-  function setFrame(frame) {
-    s.frame = frame ? { ...frame, rotation: normRotation(frame.rotation) } : null;
-    s.extent = s.frame ? frameBounds(s.frame) : is3D() ? s.extent : null;
+  const frameWidth = () => (s.frame ? 2 * s.frame.hw : 0);
+
+  /** Direction of north in the picture, in degrees clockwise: the map turn, 0 for north-up frames. */
+  function frameAngle() {
+    if (!s.frame) return 0;
+    const deg = (Math.atan2(s.frame.u[1], s.frame.u[0]) * 180) / Math.PI;
+    return ((deg % 360) + 360) % 360;
   }
 
-  // ------------------------------------------------------------ 3D frame geometry
-  // In 3D the frame is a screen-aligned viewfinder rectangle (fractions of the viewport). The ground
-  // under it at the captured camera is projected to a polygon and stored with the frame.
-
-  function rect3dPixels(frame3d, W = view.width, H = view.height) {
-    const [rw, rh] = RATIOS[s.ratio];
-    const cx = (frame3d.nx + frame3d.nw / 2) * W;
-    const cy = (frame3d.ny + frame3d.nh / 2) * H;
-    let h = frame3d.nh * H;
-    let w = (h * rw) / rh;
-    const k = Math.min(1, W / w, H / h);
-    w *= k;
-    h *= k;
-    const x = Math.min(Math.max(cx - w / 2, 0), W - w);
-    const y = Math.min(Math.max(cy - h / 2, 0), H - h);
-    return { x, y, w, h };
+  /** The frame's outline as a polygon, for clipping footprints to the frame itself. */
+  function frameRegion() {
+    // North-up frames are their own bounding box, so the analysis keeps clipping to the extent.
+    if (!s.frame || (!s.frame.corners && Math.abs(s.frame.u[1]) < 1e-9)) return undefined;
+    const ring = frameCorners(s.frame);
+    return new Polygon({ rings: [[...ring, ring[0]]], spatialReference: view.spatialReference });
   }
 
-  function setFrame3d(frame) {
-    if (!frame) {
-      s.frame3d = null;
-      if (is3D()) s.extent = null;
-      return;
-    }
-    s.frame3d = {
-      nx: frame.nx,
-      ny: frame.ny,
-      nw: frame.nw,
-      nh: frame.nh,
-      camera: frame.camera,
-      ring: frame.ring,
-      extent: frame.extent,
-      rotation: normRotation(frame.rotation ?? 0),
-      mpp: frame.mpp,
-    };
-    s.extent = new Extent({ ...frame.extent, spatialReference: view.spatialReference });
-  }
-
-  /** Converts a north-up-extent-independent drag rect into the frame used by rendering and analysis. */
-  function buildFrame3d(px) {
-    const W = view.width;
-    const H = view.height;
-    const corners = [
-      [px.x, px.y],
-      [px.x + px.w, px.y],
-      [px.x + px.w, px.y + px.h],
-      [px.x, px.y + px.h],
-    ];
-    const pts = corners.map(([x, y]) => view.toMap({ x, y }));
-    if (pts.some((p) => !p)) return null;
-    const camera = capture3DCamera?.();
-    if (!camera) return null;
-    const ring = [...pts, pts[0]].map((p) => [Math.round(p.x), Math.round(p.y)]);
-    const ext = new Extent({
-      xmin: Math.min(...pts.map((p) => p.x)),
-      ymin: Math.min(...pts.map((p) => p.y)),
-      xmax: Math.max(...pts.map((p) => p.x)),
-      ymax: Math.max(...pts.map((p) => p.y)),
-      spatialReference: view.spatialReference,
-    });
-    const cx = px.x + px.w / 2;
-    const cy = px.y + px.h / 2;
-    const x0 = Math.max(0, cx - 8);
-    const x1 = Math.min(W, cx + 8);
-    const a = view.toMap({ x: x0, y: cy });
-    const b = view.toMap({ x: x1, y: cy });
-    const lat = Math.atan(Math.sinh((ext.ymin + ext.ymax) / 2 / EARTH_RADIUS));
-    const span = Math.max(1, x1 - x0);
-    const mpp = a && b ? (Math.hypot(b.x - a.x, b.y - a.y) / span) * Math.cos(lat) : 1;
+  /** A frame of the same size as `extent`, along the current screen directions. */
+  function frameFromExtent(extent) {
     return {
-      nx: px.x / W,
-      ny: px.y / H,
-      nw: px.w / W,
-      nh: px.h / H,
-      camera,
-      ring,
-      extent: { xmin: ext.xmin, ymin: ext.ymin, xmax: ext.xmax, ymax: ext.ymax },
-      rotation: normRotation(360 - (Number(camera.heading) || 0)),
-      mpp,
+      cx: (extent.xmin + extent.xmax) / 2,
+      cy: (extent.ymin + extent.ymax) / 2,
+      ...frameAxes(),
+      hw: (extent.xmax - extent.xmin) / 2,
+      hh: (extent.ymax - extent.ymin) / 2,
     };
   }
 
-  const frame3dBox = $("region-frame3d");
-  const frame3dMask = $("region-frame3d-mask");
-  const frame3dMaskPath = $("region-frame3d-mask-path");
+  /**
+   * The frame from map point `anchor` (a corner) towards map point `p`, grown to the output ratio along the
+   * screen directions. Working in map units keeps the ratio right in a tilted 3D view, where screen pixels are
+   * not to scale.
+   */
+  function ratioFrame(anchor, p, minHeight = 0) {
+    const [rw, rh] = RATIOS[s.ratio];
+    const { u, v } = frameAxes();
+    const dx = p.x - anchor.x;
+    const dy = p.y - anchor.y;
+    const across = dx * u[0] + dy * u[1];
+    const up = dx * v[0] + dy * v[1];
+    const h = Math.max(Math.abs(up), (Math.abs(across) * rh) / rw, minHeight);
+    const w = (h * rw) / rh;
+    const sa = across < 0 ? -1 : 1;
+    const sb = up < 0 ? -1 : 1;
+    // The centre lies halfway between the anchor and the opposite corner.
+    return {
+      cx: anchor.x + (u[0] * sa * w + v[0] * sb * h) / 2,
+      cy: anchor.y + (u[1] * sa * w + v[1] * sb * h) / 2,
+      u,
+      v,
+      hw: w / 2,
+      hh: h / 2,
+    };
+  }
 
-  /** Draws (or hides) the screen-space 3D frame overlay, with a dark mask outside it. */
-  function show3dRect(px) {
-    const show = Boolean(px) && is3D() && s.active;
-    if (frame3dBox) frame3dBox.hidden = !show;
-    if (frame3dMask) frame3dMask.hidden = !show;
-    if (!show) return;
-    const W = view.width;
-    const H = view.height;
-    frame3dBox.style.left = `${px.x}px`;
-    frame3dBox.style.top = `${px.y}px`;
-    frame3dBox.style.width = `${px.w}px`;
-    frame3dBox.style.height = `${px.h}px`;
-    frame3dMask.setAttribute("viewBox", `0 0 ${W} ${H}`);
-    frame3dMaskPath.setAttribute(
-      "d",
-      `M0 0H${W}V${H}H0Z M${px.x} ${px.y}H${px.x + px.w}V${px.y + px.h}H${px.x}Z`,
+  const dragFrame = (event) => ratioFrame(view.toMap(event.origin), view.toMap({ x: event.x, y: event.y }));
+
+  /**
+   * Puts the 3D frame on the page as a rectangle on the screen, so it stays square however the view is tilted.
+   * Its outside is darkened by the element's own shadow.
+   */
+  function placeScreenFrame(f) {
+    const el = $("screen-frame");
+    el.hidden = !f || !layer.visible;
+    if (!f) return;
+    const vr = $("viewDiv").getBoundingClientRect();
+    const wr = $("map-wrap").getBoundingClientRect();
+    Object.assign(el.style, {
+      left: `${vr.left - wr.left + f.area.x}px`,
+      top: `${vr.top - wr.top + f.area.y}px`,
+      width: `${f.area.width}px`,
+      height: `${f.area.height}px`,
+    });
+  }
+
+  /** The 2D frame's outline on the ground, in pink (no capture colour is pink), so it stands apart from the 3D frame. */
+  function drawGroundOutline(f) {
+    const ring = frameCorners(f);
+    layer.add(
+      new Graphic({
+        geometry: new Polygon({ rings: [[...ring, ring[0]]], spatialReference: view.spatialReference }),
+        symbol: { type: "simple-fill", color: [0, 0, 0, 0], outline: { color: [244, 114, 182, 1], width: 3, style: "dash" } },
+      }),
     );
   }
 
-  function paintFrame3d() {
-    if (!is3D() || !s.active || !s.frame3d) return show3dRect(null);
-    show3dRect(rect3dPixels(s.frame3d));
-  }
-
-  function clampRect3d(rect, W, H) {
-    let { x, y, w, h } = rect;
-    const k = Math.min(1, W / w, H / h);
-    w *= k;
-    h *= k;
-    x = Math.min(Math.max(x, 0), W - w);
-    y = Math.min(Math.max(y, 0), H - h);
-    return { x, y, w, h };
-  }
-
-  function dragRect3d(origin, x, y) {
-    const [rw, rh] = RATIOS[s.ratio];
-    const dx = x - origin.x;
-    const dy = y - origin.y;
-    const h = Math.max(Math.abs(dy), (Math.abs(dx) * rh) / rw);
-    const w = (h * rw) / rh;
-    return clampRect3d({ x: dx < 0 ? origin.x - w : origin.x, y: dy < 0 ? origin.y - h : origin.y, w, h }, view.width, view.height);
-  }
-
-  function frameHit3d(x, y) {
-    if (!s.frame3d || s.drawing || s.busy || !s.active) return null;
-    const r = rect3dPixels(s.frame3d);
-    const corners = [
-      { x: r.x, y: r.y, ax: r.x + r.w, ay: r.y + r.h, cursor: "nwse-resize" },
-      { x: r.x + r.w, y: r.y, ax: r.x, ay: r.y + r.h, cursor: "nesw-resize" },
-      { x: r.x + r.w, y: r.y + r.h, ax: r.x, ay: r.y, cursor: "nwse-resize" },
-      { x: r.x, y: r.y + r.h, ax: r.x + r.w, ay: r.y, cursor: "nesw-resize" },
-    ];
-    for (const c of corners) {
-      if (Math.hypot(c.x - x, c.y - y) <= HANDLE_PX) return { kind: "resize", anchor: { x: c.ax, y: c.ay }, cursor: c.cursor };
-    }
-    if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) return { kind: "move", cursor: "move" };
-    return null;
-  }
-
-  function editedRect3d(edit, x, y) {
-    const W = view.width;
-    const H = view.height;
-    const start = edit.startPx;
-    if (edit.kind === "move") {
-      return clampRect3d({ ...start, x: start.x + (x - edit.originPx.x), y: start.y + (y - edit.originPx.y) }, W, H);
-    }
-    const [rw, rh] = RATIOS[s.ratio];
-    const anchor = edit.anchor;
-    const dx = x - anchor.x;
-    const dy = y - anchor.y;
-    const h = Math.max(Math.abs(dy), (Math.abs(dx) * rh) / rw, MIN_DRAW_PX);
-    const w = (h * rw) / rh;
-    const ex = dx < 0 ? -w : w;
-    const ey = dy < 0 ? -h : h;
-    return clampRect3d({ x: Math.min(anchor.x, anchor.x + ex), y: Math.min(anchor.y, anchor.y + ey), w, h }, W, H);
-  }
-
-  // ------------------------------------------------------------ drawing
-
-  /** Screen-aligned frame for a drag, keeping the output ratio; its orientation follows the map's rotation. */
-  function dragFrame(origin, rotation, x, y) {
-    const [rw, rh] = RATIOS[s.ratio];
-    const anchor = view.toMap(origin);
-    const p = view.toMap({ x, y });
-    if (!anchor || !p) return null;
-    const { u, v } = frameAxes(rotation);
-    const dx = p.x - anchor.x;
-    const dy = p.y - anchor.y;
-    const lx = dx * u.x + dy * u.y;
-    const ly = dx * v.x + dy * v.y;
-    const h = Math.max(Math.abs(ly), (Math.abs(lx) * rh) / rw);
-    const w = (h * rw) / rh;
-    const ex = lx < 0 ? -w : w;
-    const ey = ly < 0 ? -h : h;
-    return {
-      cx: anchor.x + (u.x * ex + v.x * ey) / 2,
-      cy: anchor.y + (u.y * ex + v.y * ey) / 2,
-      width: w,
-      height: h,
-      rotation: normRotation(rotation),
-    };
-  }
-
-  function pointInPolygon(points, x, y) {
-    let inside = false;
-    for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
-      const a = points[i];
-      const b = points[j];
-      if (a.y > y !== b.y > y && x < ((b.x - a.x) * (y - a.y)) / (b.y - a.y) + a.x) inside = !inside;
-    }
-    return inside;
-  }
-
-  function drawFrame(frame) {
+  function drawExtent(f) {
     layer.removeAll();
-    if (!frame) return;
-    const corners = frameCorners(frame);
-    const outline = corners.map((p) => [p.x, p.y]);
-    // Reverse winding relative to the clockwise outer ring so ArcGIS treats it as a hole.
-    const hole = corners.slice().reverse().map((p) => [p.x, p.y]);
-    const W = 2.2e7;
-    // Darken everything outside the frame: a world-sized ring with the frame as a hole.
+    placeScreenFrame(f?.screen ? f : null);
+    if (!f || f.screen) {
+      // The 2D frame set aside stays on the ground in 3D, so the 3D frame can be compared with it.
+      if (f && s.frame2d) drawGroundOutline(s.frame2d);
+      return;
+    }
+    const corners = frameCorners(f);
+    const { xmin, ymin, xmax, ymax } = frameBounds(f);
+    // Darken everything outside the frame: a large ring with the frame as a hole. In 3D a world-sized
+    // ring would be draped over the whole globe, so it only reaches well past the frame there.
+    const in3d = view.type === "3d";
+    const cx = in3d ? (xmin + xmax) / 2 : 0;
+    const cy = in3d ? (ymin + ymax) / 2 : 0;
+    const W = in3d ? Math.min(2.2e7, Math.max(xmax - xmin, ymax - ymin) * 20) : 2.2e7;
     layer.add(
       new Graphic({
         geometry: new Polygon({
           rings: [
-            [[-W, W], [W, W], [W, -W], [-W, -W], [-W, W]],
-            [...hole, hole[0]],
+            [[cx - W, cy + W], [cx + W, cy + W], [cx + W, cy - W], [cx - W, cy - W], [cx - W, cy + W]],
+            // The hole runs the other way round, as the rings of a polygon must.
+            [[...corners[0]], [...corners[3]], [...corners[2]], [...corners[1]], [...corners[0]]],
           ],
           spatialReference: view.spatialReference,
         }),
@@ -592,10 +463,7 @@ export function createRegionMode({
     );
     layer.add(
       new Graphic({
-        geometry: new Polygon({
-          rings: [[...outline, outline[0]]],
-          spatialReference: view.spatialReference,
-        }),
+        geometry: new Polygon({ rings: [[...corners, corners[0]]], spatialReference: view.spatialReference }),
         symbol: {
           type: "simple-fill",
           color: [0, 0, 0, 0],
@@ -603,10 +471,10 @@ export function createRegionMode({
         },
       }),
     );
-    for (const p of corners) {
+    for (const [x, y] of corners) {
       layer.add(
         new Graphic({
-          geometry: new Point({ x: p.x, y: p.y, spatialReference: view.spatialReference }),
+          geometry: new Point({ x, y, spatialReference: view.spatialReference }),
           symbol: { type: "simple-marker", style: "square", size: 10, color: [255, 255, 255, 1], outline: { color: [45, 212, 191, 1], width: 2 } },
         }),
       );
@@ -619,226 +487,121 @@ export function createRegionMode({
 
   /** What a drag starting at screen (x, y) would do to the frame: resize from a corner, move it, or nothing. */
   function frameHit(x, y) {
-    if (!s.frame || s.drawing || s.busy || !layer.visible) return null;
+    // In 3D nothing is dragged: the 3D frame is set by the view, and the 2D frame is only analysed there.
+    if (!s.frame || s.frame.screen || view.type === "3d" || s.drawing || s.busy || !layer.visible) return null;
     const corners = frameCorners(s.frame);
-    const screenCorners = corners.map((p) => toScreen(p.x, p.y));
-    for (let i = 0; i < corners.length; i++) {
-      const p = screenCorners[i];
-      if (Math.hypot(p.x - x, p.y - y) <= HANDLE_PX) {
-        const opposite = screenCorners[(i + 2) % corners.length];
-        const cursor = (p.x - opposite.x) * (p.y - opposite.y) >= 0 ? "nwse-resize" : "nesw-resize";
-        return { kind: "resize", index: i, cursor };
+    const screen = corners.map(([cx, cy]) => toScreen(cx, cy));
+    // Corner handles: resizing keeps the opposite corner fixed. Corners: TL, TR, BR, BL.
+    const opposite = [2, 3, 0, 1];
+    const cursors = ["nwse-resize", "nesw-resize", "nwse-resize", "nesw-resize"];
+    for (let i = 0; i < 4; i++) {
+      if (Math.hypot(screen[i].x - x, screen[i].y - y) <= HANDLE_PX) {
+        const [ax, ay] = corners[opposite[i]];
+        return { kind: "resize", anchor: { x: ax, y: ay }, cursor: cursors[i] };
       }
     }
-    if (pointInPolygon(screenCorners, x, y)) return { kind: "move", cursor: "move" };
+    if (insideQuad(x, y, screen)) return { kind: "move", cursor: "move" };
     return null;
   }
 
-  /** The frame while `edit` is dragged to screen (x, y); resizing keeps the output ratio and the frame's own axes. */
+  /** Whether screen point (x, y) lies inside the convex quadrilateral `q` (screen points in order). */
+  function insideQuad(x, y, q) {
+    let side = 0;
+    for (let i = 0; i < 4; i++) {
+      const a = q[i];
+      const b = q[(i + 1) % 4];
+      const cross = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+      if (cross === 0) continue;
+      if (side === 0) side = Math.sign(cross);
+      else if (Math.sign(cross) !== side) return false;
+    }
+    return side !== 0;
+  }
+
+  /** The frame while `edit` is dragged to screen (x, y); resizing keeps the output ratio. */
   function editedFrame(edit, x, y) {
     const p = view.toMap({ x, y });
-    if (!p) return null;
-    const start = edit.start;
     if (edit.kind === "move") {
-      return {
-        ...start,
-        cx: start.cx + (p.x - edit.origin.x),
-        cy: start.cy + (p.y - edit.origin.y),
-      };
+      const dx = p.x - edit.origin.x;
+      const dy = p.y - edit.origin.y;
+      return { ...edit.start, cx: edit.start.cx + dx, cy: edit.start.cy + dy };
     }
-    // Freeze the corner opposite the dragged one and measure in the frame's local (screen) axes.
-    const [sx, sy] = FRAME_CORNER_SIGNS[edit.index];
-    const anchor = framePoint(start, -sx * (start.width / 2), -sy * (start.height / 2));
-    const { u, v } = frameAxes(start.rotation);
-    const dx = p.x - anchor.x;
-    const dy = p.y - anchor.y;
-    const lx = dx * u.x + dy * u.y;
-    const ly = dx * v.x + dy * v.y;
-    const [rw, rh] = RATIOS[s.ratio];
-    const h = Math.max(Math.abs(ly), (Math.abs(lx) * rh) / rw, view.resolution * MIN_DRAW_PX);
-    const w = (h * rw) / rh;
-    const ex = lx < 0 ? -w : w;
-    const ey = ly < 0 ? -h : h;
-    return {
-      cx: anchor.x + (u.x * ex + v.x * ey) / 2,
-      cy: anchor.y + (u.y * ex + v.y * ey) / 2,
-      width: w,
-      height: h,
-      rotation: start.rotation,
-    };
+    return ratioFrame(edit.anchor, p, view.resolution * MIN_DRAW_PX);
   }
 
   let edit = null;
   // The drag's own origin can lag behind the press by the movement threshold, enough to miss a corner handle.
   let pressedAt = null;
   view.on("pointer-down", (event) => {
-    // Right-click drag rotates the map; do not leave a stale press point for the next left drag.
-    if (event.button === 2) return;
     pressedAt = { x: event.x, y: event.y };
   });
 
   view.on("drag", (event) => {
-    if (event.button === 2) return;
     if (s.drawing) return;
-    if (is3D()) {
-      if (event.action === "start") {
-        const at = pressedAt ?? event.origin;
-        const hit = frameHit3d(at.x, at.y);
-        if (!hit) return;
-        edit = { ...hit, dim: "3d", startPx: rect3dPixels(s.frame3d), originPx: { x: at.x, y: at.y } };
-      }
-      if (!edit || edit.dim !== "3d") return;
-      event.stopPropagation();
-      if (event.action === "end") {
-        const done = edit;
-        edit = null;
-        const px = editedRect3d(done, event.x, event.y);
-        const next = buildFrame3d(px);
-        if (next) useFrame3d(next);
-        else paintFrame3d();
-        return;
-      }
-      show3dRect(editedRect3d(edit, event.x, event.y));
-      return;
-    }
     if (event.action === "start") {
       const at = pressedAt ?? event.origin;
       const hit = frameHit(at.x, at.y);
-      const origin = hit ? view.toMap(at) : null;
-      if (!origin) return;
-      edit = { ...hit, dim: "2d", start: s.frame, origin };
+      if (!hit) return;
+      edit = { ...hit, start: s.frame, origin: view.toMap(at), current: s.frame };
     }
-    if (!edit || edit.dim !== "2d") return;
+    if (!edit) return;
     event.stopPropagation();
-    if (event.action === "end") {
-      const done = edit;
-      edit = null;
-      const next = editedFrame(done, event.x, event.y);
-      if (next) useFrame(next);
-      else drawFrame(s.frame);
-      return;
-    }
-    const next = editedFrame(edit, event.x, event.y);
-    if (!next) return;
-    drawFrame(next);
+    edit.current = editedFrame(edit, event.x, event.y);
+    drawExtent(edit.current);
+    if (event.action !== "end") return;
+    const done = edit;
+    edit = null;
+    useFrame(done.current);
   });
 
   view.on("pointer-move", (event) => {
     if (s.drawing || edit) return;
-    // 3D frame cursors are handled by the DOM pointer listeners below.
-    if (is3D()) return;
     view.container.style.cursor = frameHit(event.x, event.y)?.cursor ?? "";
   });
 
-  // 3D drawing/editing listens to pointer events on the view container in the capture phase. This keeps
-  // the SceneView navigation from swallowing the gesture while a frame is being drawn or adjusted.
-  const containerEl = view.container;
-  let drag3d = null;
-  const localPoint = (event) => {
-    const r = containerEl.getBoundingClientRect();
-    return { x: event.clientX - r.left, y: event.clientY - r.top };
-  };
-  containerEl.addEventListener(
-    "pointerdown",
-    (event) => {
-      if (!is3D() || !s.active || s.busy || event.button === 2) return;
-      if (!(event.target instanceof Node) || !containerEl.contains(event.target)) return;
-      const p = localPoint(event);
-      if (s.drawing) {
-        drag3d = { kind: "draw", pointerId: event.pointerId, origin: p };
-      } else {
-        const hit = frameHit3d(p.x, p.y);
-        if (!hit) return;
-        drag3d = { kind: "edit", pointerId: event.pointerId, ...hit, startPx: rect3dPixels(s.frame3d), originPx: p };
-      }
-      event.stopPropagation();
-      event.preventDefault();
-      containerEl.setPointerCapture?.(event.pointerId);
-    },
-    true,
-  );
-  window.addEventListener(
-    "pointermove",
-    (event) => {
-      if (!is3D() || !s.active) return;
-      const p = localPoint(event);
-      if (drag3d && drag3d.pointerId === event.pointerId) {
-        event.stopPropagation();
-        event.preventDefault();
-        if (drag3d.kind === "draw") show3dRect(dragRect3d(drag3d.origin, p.x, p.y));
-        else show3dRect(editedRect3d(drag3d, p.x, p.y));
-        return;
-      }
-      if (drag3d || s.drawing || edit) return;
-      if (!(event.target instanceof Node) || !containerEl.contains(event.target)) return;
-      const hit = frameHit3d(p.x, p.y);
-      containerEl.style.cursor = hit?.cursor ?? "";
-    },
-    true,
-  );
-  const endPointer3d = (event) => {
-    const d = drag3d;
-    if (!d || d.pointerId !== event.pointerId) return;
-    drag3d = null;
-    event.stopPropagation();
-    event.preventDefault();
-    if (containerEl.hasPointerCapture?.(event.pointerId)) containerEl.releasePointerCapture(event.pointerId);
-    const p = localPoint(event);
-    if (d.kind === "draw") {
-      if (Math.hypot(p.x - d.origin.x, p.y - d.origin.y) < MIN_DRAW_PX) {
-        paintFrame3d();
-        setStatus("region-info", "框选范围太小，请重新拖动。", "error");
-        return;
-      }
-      const built = buildFrame3d(dragRect3d(d.origin, p.x, p.y));
-      if (!built) {
-        paintFrame3d();
-        setStatus("region-info", "框选范围包含天空或超出地面，请调低倾斜角度或缩小框选范围。", "error");
-        return;
-      }
-      useFrame3d(built);
+  function setDrawing(on) {
+    if (on && view.type === "3d") {
+      setStatus("region-info", "三维下框固定在屏幕中央，平移和旋转地图即可对准区域。");
       return;
     }
-    const next = buildFrame3d(editedRect3d(d, p.x, p.y));
-    if (next) useFrame3d(next);
-    else paintFrame3d();
-  };
-  window.addEventListener("pointerup", endPointer3d, true);
-  window.addEventListener(
-    "pointercancel",
-    (event) => {
-      if (!drag3d || drag3d.pointerId !== event.pointerId) return;
-      drag3d = null;
-      if (containerEl.hasPointerCapture?.(event.pointerId)) containerEl.releasePointerCapture(event.pointerId);
-      paintFrame3d();
-    },
-    true,
-  );
-
-  window.addEventListener("resize", () => {
-    if (is3D() && s.frame3d) paintFrame3d();
-  });
-
-  function setDrawing(on) {
     s.drawing = on;
     view.container.style.cursor = on ? "crosshair" : "";
-    $("region-draw").classList.toggle("primary", on);
-    $("region-draw").textContent = on ? "在地图上拖动鼠标绘制…（点此取消）" : hasFrame() ? "▭ 重新框选" : "▭ 在地图上框选区域";
-    $("region-clear").hidden = !hasFrame();
-    if (!on && is3D()) paintFrame3d();
+    updateDrawButton();
+  }
+
+  /** In 3D the frame is always the screen rectangle, so drawing and clearing do not apply. */
+  function updateDrawButton() {
+    const draw = $("region-draw");
+    const in3d = view.type === "3d";
+    draw.disabled = in3d || s.busy;
+    draw.classList.toggle("primary", s.drawing);
+    draw.textContent = in3d
+      ? "▭ 框固定在屏幕中央"
+      : s.drawing
+        ? "在地图上拖动鼠标绘制…（点此取消）"
+        : s.extent
+          ? "▭ 重新框选"
+          : "▭ 在地图上框选区域";
+    draw.title = in3d ? "三维下框固定在屏幕中央，平移和旋转地图即可对准区域" : "";
+    $("region-clear").hidden = in3d || !s.extent;
   }
 
   /** Drops the frame and everything found for it. */
   function clearExtent() {
     s.abort?.abort();
+    s.orbitAbort?.abort();
+    clearTimeout(turnTimer);
     stopPreview();
-    setFrame(null);
-    setFrame3d(null);
-    show3dRect(null);
+    s.extent = null;
+    s.frame = null;
+    s.frame2d = null;
+    s.source = "screen";
     s.level = null;
     s.frames = [];
     s.excluded.clear();
-    drawFrame(null);
+    s.orbitShots = null;
+    s.orbitKey = "";
+    drawExtent(null);
     renderList();
     describeExtent();
     setStatus("region-status", "");
@@ -846,112 +609,260 @@ export function createRegionMode({
   }
 
   function describeExtent() {
-    if (is3D()) {
-      if (!s.frame3d) {
-        setStatus("region-info", `在三维地图上点上方按钮后拖动框选（按所选比例），会自动分析框内真正换过瓦片的影像；预览和导出保持三维视角。`);
-        return;
-      }
-      const { extent, rotation } = s.frame3d;
-      const lat = Math.atan(Math.sinh((extent.ymin + extent.ymax) / 2 / EARTH_RADIUS));
-      const km = (v) => ((v * Math.cos(lat)) / 1000).toFixed(v * Math.cos(lat) < 10000 ? 2 : 1);
-      const [w, h] = outputSize();
-      const angle = rotation > 0.5 && rotation < 359.5 ? ` · 视角 ${Math.round(rotation)}°` : "";
-      const bottom = Math.hypot(
-        s.frame3d.ring[2][0] - s.frame3d.ring[3][0],
-        s.frame3d.ring[2][1] - s.frame3d.ring[3][1],
-      );
+    if (!s.frame) {
       setStatus(
         "region-info",
-        `范围约 ${km(extent.xmax - extent.xmin)} × ${km(extent.ymax - extent.ymin)} km${angle} · 三维视角 · 输出 ${w}×${h} · 瓦片 ${chooseLevelForHeight(Math.max(bottom, 1), w)} 级`,
+        view.type === "3d"
+          ? "三维视角里找不到地面（可能对着天空），请降低倾斜角或平移地图。"
+          : `平移到目标位置，点上方按钮后在地图上拖动框选；会自动分析框内真正换过瓦片的影像。`,
       );
       return;
     }
-    if (!s.frame) {
-      setStatus("region-info", `平移到目标位置，点上方按钮后在地图上拖动框选；会自动分析框内真正换过瓦片的影像。`);
-      return;
-    }
-    const { width: fw, height: fh, cy, rotation } = s.frame;
+    const { cy, hw, hh } = s.frame;
     const lat = Math.atan(Math.sinh(cy / EARTH_RADIUS));
     const km = (v) => ((v * Math.cos(lat)) / 1000).toFixed(v * Math.cos(lat) < 10000 ? 2 : 1);
     const [w, h] = outputSize();
-    const angle = rotation > 0.5 && rotation < 359.5 ? ` · 视角 ${Math.round(rotation)}°` : "";
-    setStatus(
-      "region-info",
-      `范围约 ${km(fw)} × ${km(fh)} km${angle} · 输出 ${w}×${h} · 瓦片 ${chooseLevelForHeight(fh, h)} 级`,
-    );
+    // The level follows the frame's own height, not the bounding box of a tilted frame.
+    const sized = { ymin: cy - hh, ymax: cy + hh };
+    setStatus("region-info", `范围约 ${km(2 * hw)} × ${km(2 * hh)} km · 输出 ${w}×${h} · 瓦片 ${chooseLevel(sized, h)} 级`);
   }
 
-  let drawRotation = 0;
   view.on("drag", (event) => {
-    if (event.button === 2) return;
     if (!s.drawing) return;
     event.stopPropagation();
-    if (is3D()) {
-      if (event.action === "start") return;
-      const px = dragRect3d(event.origin, event.x, event.y);
-      show3dRect(px);
-      if (event.action !== "end") return;
-      if (Math.hypot(event.x - event.origin.x, event.y - event.origin.y) < MIN_DRAW_PX) {
-        paintFrame3d();
-        setStatus("region-info", "框选范围太小，请重新拖动。", "error");
-        return;
-      }
-      const built = buildFrame3d(px);
-      if (!built) {
-        paintFrame3d();
-        setStatus("region-info", "框选范围包含天空或超出地面，请调低倾斜角度或缩小框选范围。", "error");
-        return;
-      }
-      useFrame3d(built);
-      return;
-    }
-    if (event.action === "start") {
-      // Lock the view's rotation for this drag so the frame stays aligned to what is on screen.
-      drawRotation = normRotation(view.rotation);
-      return;
-    }
-    const frame = dragFrame(event.origin, drawRotation, event.x, event.y);
-    if (!frame) return;
-    drawFrame(frame);
+    const rect = screenRect(event.origin, event.x, event.y);
+    if (event.action === "start") return;
+    drawExtent(dragFrame(event));
     if (event.action !== "end") return;
 
-    // Either screen axis may stay still: a straight vertical drag on a 9:16 frame is a valid portrait box.
-    if (Math.hypot(event.x - event.origin.x, event.y - event.origin.y) < MIN_DRAW_PX) {
-      drawFrame(s.frame);
+    if (rect.w < MIN_DRAW_PX || rect.h < MIN_DRAW_PX) {
+      drawExtent(s.frame);
       setStatus("region-info", "框选范围太小，请重新拖动。", "error");
       return;
     }
-    useFrame(frame);
+    useFrame(dragFrame(event));
   });
 
   function useFrame(frame, { goTo = false } = {}) {
-    setFrame(frame);
+    s.frame = frame;
+    s.extent = frameBounds(frame);
     setDrawing(false);
-    if (is3D()) {
-      drawFrame(null);
-      paintFrame3d();
-    } else {
-      setFrame3d(null);
-      show3dRect(null);
-      drawFrame(s.frame);
+    drawExtent(frame);
+    describeExtent();
+    analyze();
+    if (goTo) view.goTo(s.extent.expand(1.25)).catch(() => {});
+  }
+
+  // A turn runs many steps; the scan starts once the map has settled for this long.
+  const TURN_ANALYZE_DELAY_MS = 600;
+  let turnTimer = null;
+
+  /**
+   * Keeps the frame upright on the screen when the map turns: same centre and size, new directions.
+   * The 3D orbit turns the camera itself while it films, so the frame is left alone then.
+   */
+  function turnChanged() {
+    if (!s.frame || s.frame.screen || edit || s.drawing || s.orbitAbort) return;
+    const { u, v } = frameAxes();
+    if (Math.abs(s.frame.u[0] - u[0]) < 1e-9 && Math.abs(s.frame.u[1] - u[1]) < 1e-9) return;
+    s.frame = { ...s.frame, u, v };
+    // With the 2D frame chosen in 3D, the set-aside frame is this same frame.
+    if (s.source === "map") s.frame2d = s.frame;
+    s.extent = frameBounds(s.frame);
+    drawExtent(s.frame);
+    describeExtent();
+    clearTimeout(turnTimer);
+    turnTimer = setTimeout(analyze, TURN_ANALYZE_DELAY_MS);
+  }
+
+  /**
+   * The 3D frame: the ground under the screen rectangle that the video films, as the view is now. The
+   * rectangle is the same whatever the camera does, so it stays square on the screen when the view tilts.
+   */
+  function screenFrame() {
+    const [w, h] = outputSize();
+    const area = screenArea(view.width, view.height, w, h, s.screenScale);
+    const { x, y, width, height } = area;
+    const pts = [[x, y], [x + width, y], [x + width, y + height], [x, y + height]].map(([px, py]) =>
+      view.toMap({ x: px, y: py }),
+    );
+    // Above the horizon there is no ground under the rectangle.
+    if (pts.some((p) => !p)) return null;
+    const corners = pts.map((p) => [p.x, p.y]);
+    const xs = corners.map((c) => c[0]);
+    const ys = corners.map((c) => c[1]);
+    const xmin = Math.min(...xs);
+    const xmax = Math.max(...xs);
+    const ymin = Math.min(...ys);
+    const ymax = Math.max(...ys);
+    // The flat pictures of a 3D frame are north-up, over its bounding box.
+    return { cx: (xmin + xmax) / 2, cy: (ymin + ymax) / 2, u: [1, 0], v: [0, 1], hw: (xmax - xmin) / 2, hh: (ymax - ymin) / 2, corners, area, screen: true };
+  }
+
+  function sameFootprint(a, b) {
+    const tol = 1e-3 * (a.hw + a.hh);
+    return a.corners.every((c, i) => Math.abs(c[0] - b.corners[i][0]) < tol && Math.abs(c[1] - b.corners[i][1]) < tol);
+  }
+
+  /** Finds the 3D frame again for the current view; the scan follows once the view has settled. */
+  function refresh3dFrame({ scan = true, force = false } = {}) {
+    // The orbit moves the camera itself while it films; the frame is found again when it is over.
+    // With the 2D frame chosen in 3D there is no 3D frame to find.
+    if (s.orbitAbort || s.source === "map") return;
+    // The 2D frame is set aside before the 3D frame replaces it, whichever of the two comes first.
+    if (s.frame && !s.frame.screen) s.frame2d = s.frame;
+    // The set-aside 2D frame turns with the view too, so its outline on the ground stays upright.
+    if (s.frame2d) s.frame2d = { ...s.frame2d, ...frameAxes() };
+    const frame = screenFrame();
+    const prev = s.frame;
+    s.frame = frame;
+    s.extent = frame ? frameBounds(frame) : null;
+    drawExtent(frame);
+    describeExtent();
+    const same = !force && prev?.corners && frame && sameFootprint(prev, frame);
+    if (scan && !same && layer.visible) {
+      clearTimeout(turnTimer);
+      turnTimer = setTimeout(analyze, TURN_ANALYZE_DELAY_MS);
     }
-    describeExtent();
-    analyze();
-    if (goTo && s.extent) view.goTo(s.extent.expand(1.25)).catch(() => {});
   }
 
-  function useFrame3d(frame, { goTo = false } = {}) {
-    setFrame3d(frame);
-    setDrawing(false);
-    setFrame(null);
-    drawFrame(null);
-    paintFrame3d();
-    if (goTo && frame.camera && goTo3DCamera) goTo3DCamera(frame.camera).catch(() => {});
-    describeExtent();
-    analyze();
+  /** The view moved or turned: a 2D frame turns with the map, a 3D frame is found again. */
+  function viewChanged() {
+    if (view.type === "3d" && s.source === "screen") refresh3dFrame();
+    else turnChanged();
   }
 
-  /** Fits a map extent into the output ratio, as a north-up frame (rotation 0). */
+  /**
+   * Called before the view switches between 2D and 3D. The 2D graphics are taken off the shared layer first: a
+   * 3D camera move stalls while the 2D frame's polygon is still on the map.
+   */
+  function dimensionChanging() {
+    if (s.frame && !s.frame.screen) s.frame2d = s.frame;
+    // Every switch of dimension starts from the frame of the new view: the 3D frame in 3D.
+    s.source = "screen";
+    layer.removeAll();
+  }
+
+  /**
+   * Called after the view switched between 2D and 3D. The 2D frame is set aside while the view is 3D, where
+   * the frame is the screen rectangle, and comes back on the way to 2D. An orbit switches views itself, and
+   * leaves the frame alone.
+   */
+  function dimensionChanged() {
+    if (s.orbitAbort) return;
+    // A sequence is flat pictures, so in 3D the kind is the three-dimensional one; back on 2D it returns.
+    if (view.type === "3d" && s.kind === "sequence") {
+      setKind("orbit");
+      s.kindFromDim = true;
+    } else if (view.type !== "3d" && s.kindFromDim) {
+      setKind("sequence");
+      s.kindFromDim = false;
+    }
+    if (view.type === "3d") {
+      refresh3dFrame();
+    } else {
+      const back = s.frame2d;
+      s.frame2d = null;
+      if (back && back !== s.frame) useFrame(back);
+      // The 2D frame was the frame already (chosen in 3D), so it is drawn again without analysing it anew.
+      else if (back) {
+        drawExtent(back);
+        describeExtent();
+      } else if (s.frame?.screen || !s.frame) clearExtent();
+    }
+    updateSourceChoices();
+    updateDrawButton();
+  }
+
+  /**
+   * In 3D the analysis and preview follow either the 3D screen frame, or the 2D frame set aside (as flat
+   * pictures, since the camera is not orbiting it). Choosing the 2D frame from 3D is what makes it the frame.
+   */
+  function chooseSource(source) {
+    if (source === s.source || !s.frame2d || view.type !== "3d" || s.busy || s.drawing || s.orbitAbort) return;
+    s.source = source;
+    if (source === "map") {
+      // The orbit only films the 3D frame, so the 2D frame is previewed as a sequence.
+      if (s.kind === "orbit") {
+        setKind("sequence");
+        s.kindFromDim = true;
+      }
+      s.frame = s.frame2d;
+      s.extent = frameBounds(s.frame);
+      drawExtent(s.frame);
+      describeExtent();
+      analyze();
+    } else {
+      // Back on the 3D frame, a sequence becomes the three-dimensional kind again, as when entering 3D.
+      if (s.kind === "sequence") {
+        setKind("orbit");
+        s.kindFromDim = true;
+      }
+      refresh3dFrame({ force: true });
+    }
+    updateSourceChoices();
+  }
+
+  /** The 3D/2D choice shows in 3D once a 2D frame is set aside; the orbit kind only applies to the 3D frame. */
+  function updateSourceChoices() {
+    const in3d = view.type === "3d";
+    $("region-source-row").hidden = !in3d || !s.frame2d;
+    setSegment("region-source", s.source);
+    $("region-kind").querySelector('[data-kind="orbit"]').disabled = in3d && s.source === "map";
+  }
+
+  /** Where a 3D view should look: the centre of the 2D frame, so that the screen rectangle lands on it. */
+  function preferredCentre() {
+    const f = s.frame2d ?? (s.frame && !s.frame.screen ? s.frame : null);
+    return f ? new Point({ x: f.cx, y: f.cy, spatialReference: view.spatialReference }) : null;
+  }
+
+  // The 3D frame's corner handles resize it about the screen centre, keeping the output ratio. The handles sit
+  // outside the view, so a drag on them never reaches the map.
+  let resizing = false;
+
+  /** Sets the frame's size from a pointer at screen (clientX, clientY): its corner follows the pointer. */
+  function resizeScreenFrame(clientX, clientY) {
+    const vr = $("viewDiv").getBoundingClientRect();
+    const [w, h] = outputSize();
+    const full = screenArea(view.width, view.height, w, h); // the automatic size, at scale 1
+    const dx = clientX - vr.left - view.width / 2;
+    const dy = clientY - vr.top - view.height / 2;
+    // Averaging the two ratios keeps a diagonal drag under the pointer as the output ratio is locked.
+    const k = (Math.abs(dx) / (full.width / 2) + Math.abs(dy) / (full.height / 2)) / 2;
+    s.screenScale = Math.min(MAX_SCREEN_SCALE, Math.max(MIN_SCREEN_SCALE, k));
+    refresh3dFrame({ scan: false });
+  }
+
+  for (const handle of $("screen-frame").querySelectorAll(".screen-handle")) {
+    handle.addEventListener("pointerdown", (event) => {
+      if (view.type !== "3d" || !s.frame?.screen || s.busy || s.drawing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      handle.setPointerCapture(event.pointerId);
+      resizing = true;
+    });
+    handle.addEventListener("pointermove", (event) => {
+      if (!resizing) return;
+      resizeScreenFrame(event.clientX, event.clientY);
+    });
+    const finish = (event) => {
+      if (!resizing) return;
+      resizing = false;
+      if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId);
+      // The footprint changed while dragging; search it now the size is settled.
+      refresh3dFrame({ force: true });
+    };
+    handle.addEventListener("pointerup", finish);
+    handle.addEventListener("pointercancel", finish);
+    handle.addEventListener("dblclick", () => {
+      if (view.type !== "3d" || !s.frame?.screen || s.busy) return;
+      s.screenScale = 1;
+      refresh3dFrame({ force: true });
+    });
+  }
+
+  /** Grows `extent` to the output ratio around its centre, with a small margin. */
   function fitToRatio(extent) {
     const [rw, rh] = RATIOS[s.ratio];
     let w = extent.xmax - extent.xmin;
@@ -960,20 +871,21 @@ export function createRegionMode({
     else h = (w * rh) / rw;
     w *= FOOTPRINT_MARGIN;
     h *= FOOTPRINT_MARGIN;
-    return {
-      cx: (extent.xmin + extent.xmax) / 2,
-      cy: (extent.ymin + extent.ymax) / 2,
-      width: w,
-      height: h,
-      rotation: 0,
-    };
+    const cx = (extent.xmin + extent.xmax) / 2;
+    const cy = (extent.ymin + extent.ymax) / 2;
+    return new Extent({
+      xmin: cx - w / 2,
+      ymin: cy - h / 2,
+      xmax: cx + w / 2,
+      ymax: cy + h / 2,
+      spatialReference: view.spatialReference,
+    });
   }
 
   // ------------------------------------------------------------ analysis
 
   async function analyze() {
-    const mode3d = is3D();
-    if (mode3d ? !s.frame3d : !s.frame) return;
+    if (!s.extent) return;
     s.abort?.abort();
     const abort = (s.abort = new AbortController());
     const pending = s.pendingExcluded;
@@ -983,49 +895,34 @@ export function createRegionMode({
     s.excluded.clear();
     renderList();
 
-    const [w, h] = outputSize();
-    let extent, zoom, generalize, clipPolygon;
-    if (mode3d) {
-      const f = s.frame3d;
-      extent = new Extent({ ...f.extent, spatialReference: view.spatialReference });
-      clipPolygon = new Polygon({ rings: [f.ring], spatialReference: view.spatialReference });
-      const bottom = Math.hypot(f.ring[2][0] - f.ring[3][0], f.ring[2][1] - f.ring[3][1]);
-      zoom = chooseLevelForHeight(Math.max(bottom, 1), w);
-      generalize = (Math.abs(f.extent.ymax - f.extent.ymin) / h) * 2;
-    } else {
-      extent = s.extent;
-      zoom = chooseLevelForHeight(s.frame.height, h);
-      generalize = (s.frame.height / h) * 2;
-    }
-    setStatus("region-status", "正在扫描框内的瓦片变化…", "busy");
+    const [, h] = outputSize();
+    const generalize = ((s.extent.ymax - s.extent.ymin) / h) * 2;
+    setStatus("region-status", "正在扫描框内各级别的瓦片变化…", "busy");
     try {
-      const { results, level } = await analyzer.analyzeArea(
-        getReleases(),
-        extent,
-        zoom,
-        generalize,
-        {
-          signal: abort.signal,
-          clipPolygon,
-          onProgress: (phase, done, total) =>
-            setStatus(
-              "region-status",
-              phase === "tiles"
-                ? `正在扫描框内的瓦片变化（第 ${done} 次请求）`
-                : `正在查询有变化的 ${total} 期元数据 ${done} / ${total}（较早的版本查询较慢）`,
-              "busy",
-            ),
-        },
-      );
+      const { results, level } = await analyzer.analyzeArea(getReleases(), s.extent, generalize, {
+        signal: abort.signal,
+        region: frameRegion(),
+        onProgress: (phase, done, total) =>
+          setStatus(
+            "region-status",
+            phase === "tiles"
+              ? `正在扫描框内的瓦片变化（第 ${done} 次请求）`
+              : `正在查询有变化的 ${total} 期元数据 ${done} / ${total}（较早的版本查询较慢）`,
+            "busy",
+          ),
+      });
       if (abort !== s.abort) return;
       s.level = level;
       s.frames = captureChanges(results);
-      for (const num of pending ?? []) if (s.frames.some((f) => f.release.releaseNum === num)) s.excluded.add(num);
+      // Saved projects listed releases by number; those match every frame of the release.
+      for (const key of pending ?? []) {
+        for (const f of s.frames) if (String(key) === frameKey(f) || String(key) === String(f.release.releaseNum)) s.excluded.add(frameKey(f));
+      }
       renderList();
       const failed = results.filter((r) => !r.captures).length;
       setStatus(
         "region-status",
-        `${getReleases().length} 期中有 ${results.length} 期换过瓦片，其中拍摄时间变化 ${s.frames.length} 次` +
+        `${getReleases().length} 期中有 ${results.length} 组（版本 × 级别）换过瓦片，去掉重复后共 ${s.frames.length} 期不同影像` +
           (failed ? `（${failed} 期查询失败，已跳过）` : ""),
       );
     } catch (err) {
@@ -1040,24 +937,26 @@ export function createRegionMode({
       container.append(
         Object.assign(document.createElement("div"), {
           className: "empty",
-          textContent: hasFrame() ? "暂无结果" : "还没有框选区域",
+          textContent: s.extent ? "暂无结果" : "还没有框选区域",
         }),
       );
       return;
     }
-    s.frames.forEach(({ release, captures }, i) => {
+    s.frames.forEach((frame, i) => {
+      const { release, level, captures } = frame;
+      const key = frameKey(frame);
       const main = captures[0];
       const row = document.createElement("div");
-      row.className = "item" + (s.excluded.has(release.releaseNum) ? " skipped" : "");
+      row.className = "item" + (s.excluded.has(key) ? " skipped" : "");
       const cb = Object.assign(document.createElement("input"), {
         type: "checkbox",
-        checked: !s.excluded.has(release.releaseNum),
+        checked: !s.excluded.has(key),
         title: "是否放进视频",
       });
       cb.addEventListener("click", (e) => e.stopPropagation());
       cb.addEventListener("change", () => {
-        if (cb.checked) s.excluded.delete(release.releaseNum);
-        else s.excluded.add(release.releaseNum);
+        if (cb.checked) s.excluded.delete(key);
+        else s.excluded.add(key);
         row.classList.toggle("skipped", !cb.checked);
       });
       const text = document.createElement("span");
@@ -1065,7 +964,8 @@ export function createRegionMode({
       text.append(
         Object.assign(document.createElement("strong"), { textContent: `拍摄 ${main.date ?? "未知"}` }),
         Object.assign(document.createElement("small"), {
-          textContent: `发布 ${release.date}` + (captures.length > 1 ? ` · 框内共 ${captures.length} 次拍摄` : ""),
+          textContent:
+            `发布 ${release.date} · ${level} 级` + (captures.length > 1 ? ` · 框内共 ${captures.length} 次拍摄` : ""),
         }),
       );
       const meta = Object.assign(document.createElement("span"), {
@@ -1079,7 +979,12 @@ export function createRegionMode({
         .join("\n");
       row.addEventListener("click", () => {
         for (const el of container.querySelectorAll(".item")) el.classList.toggle("active", el === row);
-        showRelease(release);
+        // Shows this frame's own level: a coarse capture is hidden under finer imagery at a closer zoom.
+        showRelease(release, {
+          level,
+          x: (s.extent.xmin + s.extent.xmax) / 2,
+          y: (s.extent.ymin + s.extent.ymax) / 2,
+        });
       });
       row.dataset.index = i;
       container.append(row);
@@ -1089,89 +994,42 @@ export function createRegionMode({
   // ------------------------------------------------------------ rendering, preview, export
 
   function selectedFrames() {
-    return s.frames.filter((f) => !s.excluded.has(f.release.releaseNum));
+    return s.frames.filter((f) => !s.excluded.has(frameKey(f)));
   }
 
   async function ensureRendered(frames, signal) {
     const [w, h] = outputSize();
-    const mode3d = is3D();
-    let key;
-    if (mode3d) {
-      const f = s.frame3d;
-      const cam = f.camera;
-      key = [
-        "3d",
-        f.nx,
-        f.ny,
-        f.nw,
-        f.nh,
-        cam.cx,
-        cam.cy,
-        cam.scale,
-        cam.heading,
-        cam.tilt,
-        w,
-        h,
-        s.level,
-      ]
-        .map((v) => (typeof v === "number" ? Number(v).toFixed(3) : v))
-        .join("|");
-    } else {
-      const { cx, cy, width, height, rotation } = s.frame;
-      key = ["2d", cx, cy, width, height, rotation, w, h, s.level].map((v) => Number(v).toFixed(3)).join("|");
-    }
+    const { xmin, ymin, xmax, ymax } = s.extent;
+    // A rotated frame has the same bounding box as a differently turned one, so its shape is part of the key.
+    const shape = s.frame ? [...s.frame.u, ...s.frame.v, s.frame.cx, s.frame.cy, s.frame.hw, s.frame.hh].map((v) => v.toFixed(6)).join(",") : "";
+    const key = [xmin, ymin, xmax, ymax, w, h].map((v) => Math.round(v)).join("|") + shape;
     if (key !== s.renderKey) {
       s.rendered.clear();
       s.renderKey = key;
     }
-    const todo = frames.filter((f) => !s.rendered.has(f.release.releaseNum));
-    if (mode3d) {
-      const done = frames.length - todo.length;
-      if (todo.length) {
-        if (!render3DFrames) throw new Error("当前环境不支持三维渲染");
-        const blobs = await render3DFrames({
-          frame3d: s.frame3d,
-          ratio: s.ratio,
-          width: w,
-          height: h,
-          releases: todo.map((f) => f.release),
-          signal,
-          onProgress: (i) => {
-            const text = `正在渲染三维画面 ${done + i} / ${frames.length}（逐帧三维渲染较慢，请稍候）`;
-            setStatus("region-status", text, "busy");
-            setCoverText(text);
-          },
-        });
-        todo.forEach((f, i) => s.rendered.set(f.release.releaseNum, blobs[i]));
-      }
-      return frames.map(({ release, captures }) => ({
-        image: s.rendered.get(release.releaseNum),
-        captureDate: captures[0].date ?? "未知",
-        captureCount: captures.length,
-        releaseDate: release.date,
-      }));
-    }
+    const todo = frames.filter((f) => !s.rendered.has(frameKey(f)));
     let done = frames.length - todo.length;
     let next = 0;
     const worker = async () => {
       while (next < todo.length) {
-        const { release } = todo[next++];
-        const blob = await renderFrame(release, s.frame, s.level, w, h, signal);
-        s.rendered.set(release.releaseNum, blob);
+        const frame = todo[next++];
+        // Each frame is drawn at the level its own tiles were found at, so an old capture is not magnified.
+        const blob = await renderFrame(frame.release, s.extent, frame.level, w, h, signal, s.frame);
+        s.rendered.set(frameKey(frame), blob);
         setStatus("region-status", `正在合成画面 ${++done} / ${frames.length}`, "busy");
       }
     };
     await Promise.all(Array.from({ length: RENDER_WORKERS }, worker));
-    return frames.map(({ release, captures }) => ({
-      image: s.rendered.get(release.releaseNum),
-      captureDate: captures[0].date ?? "未知",
-      captureCount: captures.length,
-      releaseDate: release.date,
+    return frames.map((frame) => ({
+      image: s.rendered.get(frameKey(frame)),
+      captureDate: frame.captures[0].date ?? "未知",
+      captureCount: frame.captures.length,
+      releaseDate: frame.release.date,
     }));
   }
 
   function canRender() {
-    if (!hasFrame() || s.level === null || !s.frames.length) {
+    if (!s.extent || s.level === null || !s.frames.length) {
       setStatus("region-status", "请先框选区域并等待分析完成", "error");
       return false;
     }
@@ -1206,22 +1064,90 @@ export function createRegionMode({
     showEditorBesidePreview(false);
   }
 
+  function cameraSettings() {
+    return {
+      motion: $("orbit-motion").value,
+      tilt: Number($("orbit-tilt").value),
+      sweep: Number($("orbit-sweep").value),
+    };
+  }
+
+  /** The 3D shots for the selected frames, captured again only when something that shapes them changed. */
+  async function ensureOrbit(picked) {
+    const [w, h] = outputSize();
+    const { motion, tilt, sweep } = cameraSettings();
+    // The camera faces the way the map is turned, so the frame is upright on the picture (camera heading is clockwise from north).
+    const heading = (((-turn()) % 360) + 360) % 360;
+    const shotsPerFrame = Math.max(2, Math.round(((s.holdMs + s.fadeMs) / 1000) * ORBIT_FPS));
+    const { xmin, ymin, xmax, ymax } = s.extent;
+    const key = [
+      motion,
+      ...[xmin, ymin, xmax, ymax, w, h, tilt, heading, sweep, terrainKey() * 10].map(Math.round),
+      motion === "fixed" ? 1 : shotsPerFrame,
+      ...picked.map((f) => f.release.releaseNum),
+    ].join("|");
+    if (key !== s.orbitKey) {
+      // Capturing takes minutes, so the preview button cancels it meanwhile.
+      s.orbitAbort = new AbortController();
+      $("region-preview").disabled = false;
+      $("region-preview").textContent = "■ 取消拍摄";
+      setStatus("region-status", "正在切换到三维并准备拍摄…", "busy");
+      try {
+        s.orbitShots = await captureOrbit({
+          releases: picked.map((f) => f.release),
+          width: w,
+          height: h,
+          screenScale: s.screenScale,
+          shotsPerFrame,
+          motion,
+          heading,
+          tilt,
+          sweep,
+          signal: s.orbitAbort.signal,
+          onProgress: (done, total) => setStatus("region-status", `正在拍摄三维画面 ${done} / ${total}（请不要操作地图）`, "busy"),
+        });
+        s.orbitKey = key;
+      } finally {
+        s.orbitAbort = null;
+        $("region-preview").textContent = "▶ 预览";
+      }
+    }
+    return s.orbitShots;
+  }
+
+  /** Frames to play, and for the 3D orbit the extra options that carry its shots. */
+  async function videoFrames() {
+    const selected = selectedFrames();
+    if (s.kind !== "orbit") return { frames: await ensureRendered(selected), extra: {} };
+    // The camera films each release once; its level only matters for the flat pictures.
+    const picked = selected.filter((f, i) => selected.findIndex((g) => g.release.releaseNum === f.release.releaseNum) === i);
+    const shots = await ensureOrbit(picked);
+    const frames = picked.map(({ release, captures }, i) => ({
+      image: shots.find((shot) => shot.frame === i)?.blob,
+      captureDate: captures[0].date ?? "未知",
+      captureCount: captures.length,
+      releaseDate: release.date,
+    }));
+    // A fixed camera has one scale (approximately, across the frame); a moving camera has none, so only the north arrow shows.
+    if (cameraSettings().motion === "fixed") {
+      return { frames, extra: { kind: "sequence", heading: shots[0]?.heading ?? 0, metersPerPixel: metersPerPixel3d() } };
+    }
+    return { frames, extra: { shots, fps: ORBIT_FPS, metersPerPixel: 0 } };
+  }
+
   async function preview() {
+    if (s.orbitAbort) return s.orbitAbort.abort();
     if (s.player) return stopPreview();
     if (s.busy || !canRender()) return;
     setBusy(true);
-    const mode3d = is3D();
-    s.renderAbort = new AbortController();
-    if (mode3d) setCover("正在渲染三维画面…");
     try {
-      const frames = await ensureRendered(selectedFrames(), s.renderAbort.signal);
+      const { frames, extra } = await videoFrames();
       const [w, h] = outputSize();
       const canvas = $("region-canvas");
       canvas.width = w;
       canvas.height = h;
       showEditorBesidePreview(true);
       $("region-preview-overlay").hidden = false;
-      hideCover();
       $("region-preview").textContent = "■ 停止预览";
       // Loops until closed, so edits always have a moving picture to show on; each round
       // also picks up changed durations and transitions.
@@ -1231,7 +1157,7 @@ export function createRegionMode({
         const opts = playOptions((i, n) =>
           setStatus("region-status", `${s.kind === "compare" ? "预览前后对比" : `预览中 ${i} / ${n}`}（第 ${round} 遍，循环播放）`, "busy"),
         );
-        return playVideo(canvas, frames, { ...opts, preview: true });
+        return playVideo(canvas, frames, { ...opts, ...extra, preview: true });
       };
       s.player = play();
       setBusy(false);
@@ -1243,12 +1169,10 @@ export function createRegionMode({
       }
       setStatus("region-status", "预览已关闭");
     } catch (err) {
-      if (err?.name === "AbortError") setStatus("region-status", "已取消渲染");
+      if (err.name === "AbortError") setStatus("region-status", "已取消拍摄三维画面");
       else setStatus("region-status", `预览失败：${err.message}`, "error");
       stopPreview();
     } finally {
-      s.renderAbort = null;
-      hideCover();
       setBusy(false);
       if (s.player) $("region-preview").textContent = "■ 停止预览";
     }
@@ -1258,36 +1182,30 @@ export function createRegionMode({
     if (s.busy || !canRender()) return;
     stopPreview();
     setBusy(true);
-    const mode3d = is3D();
-    s.renderAbort = new AbortController();
-    if (mode3d) setCover("正在渲染三维画面…");
     try {
-      const frames = await ensureRendered(selectedFrames(), s.renderAbort.signal);
-      hideCover();
+      const { frames, extra } = await videoFrames();
       const [w, h] = outputSize();
       const compare = s.kind === "compare";
-      const { blob, ext } = await recordVideo(
-        frames,
-        w,
-        h,
-        playOptions((i, n) =>
+      const orbit = s.kind === "orbit";
+      const { blob, ext } = await recordVideo(frames, w, h, {
+        ...playOptions((i, n) =>
           setStatus("region-status", `正在录制${compare ? "前后对比" : ` ${i} / ${n}`}（请保持本页面在前台）`, "busy"),
         ),
-      );
+        ...extra,
+      });
       const a = Object.assign(document.createElement("a"), {
         href: URL.createObjectURL(blob),
-        download: `wayback_${compare ? "compare_" : ""}${frames[0].captureDate}_${frames.at(-1).captureDate}_${w}x${h}.${ext}`,
+        download: `wayback_${compare ? "compare_" : orbit ? "3d_" : ""}${frames[0].captureDate}_${frames.at(-1).captureDate}_${w}x${h}.${ext}`,
       });
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
-      const what = compare ? "前后对比视频" : `${frames.length} 帧视频`;
+      const motion = CAMERA_MOTIONS[cameraSettings().motion];
+      const what = compare ? "前后对比视频" : orbit ? `${frames.length} 期三维视频（${motion}）` : `${frames.length} 帧视频`;
       setStatus("region-status", `已导出${what}（${ext.toUpperCase()}，${(blob.size / 1048576).toFixed(1)} MB）`);
     } catch (err) {
-      if (err?.name === "AbortError") setStatus("region-status", "已取消渲染");
+      if (err.name === "AbortError") setStatus("region-status", "已取消拍摄三维画面");
       else setStatus("region-status", `导出失败：${err.message}`, "error");
     } finally {
-      s.renderAbort = null;
-      hideCover();
       setBusy(false);
     }
   }
@@ -1306,11 +1224,10 @@ export function createRegionMode({
     s.ratio = ratio;
     // A frame of another shape cannot be reused; ask for a new one.
     s.abort?.abort();
-    setFrame(null);
-    setFrame3d(null);
-    show3dRect(null);
+    s.extent = null;
+    s.frame = null;
     s.frames = [];
-    drawFrame(null);
+    drawExtent(null);
     renderList();
     describeExtent();
     setStatus("region-status", "");
@@ -1331,6 +1248,32 @@ export function createRegionMode({
   slider("region-endhold", "endHoldMs");
   segment("region-kind", "kind", (kind) => {
     s.kind = kind;
+    s.kindFromDim = false;
+    $("orbit-settings").hidden = kind !== "orbit";
+  });
+  const MOTION_HINTS = {
+    orbit: "镜头绕框选区域匀速转动，转过「环绕角度」，转到一半时画面与地图方向一致（框保持竖直）。每期拍「停留 + 过渡」秒的画面。",
+    fixed: "镜头固定在设定的倾斜角，朝向与地图方向一致，每期只拍一张，播放时和延时序列一样，可用过渡效果、首尾加停和缓慢推镜。",
+    push: "镜头从远处慢慢推近到框选范围，倾斜角和朝向不变（朝向与地图方向一致）。每期拍「停留 + 过渡」秒的画面。",
+    rise: "镜头从正上方俯视慢慢压低到设定的倾斜角，地形起伏逐渐显现。每期拍「停留 + 过渡」秒的画面。",
+  };
+  function showMotion() {
+    const motion = $("orbit-motion").value;
+    $("orbit-sweep-field").hidden = motion !== "orbit";
+    $("orbit-motion-hint").textContent = MOTION_HINTS[motion];
+  }
+  $("orbit-motion").replaceChildren(...Object.entries(CAMERA_MOTIONS).map(([value, label]) => new Option(label, value)));
+  $("orbit-motion").addEventListener("change", showMotion);
+  showMotion();
+  $("orbit-use-view").addEventListener("click", () => {
+    if (view.type !== "3d") {
+      setStatus("region-status", "请先点地图左上角的 3D，把视角调整好后再点这里", "error");
+      return;
+    }
+    const { tilt } = view.camera;
+    $("orbit-tilt").value = Math.min(80, Math.round(tilt / 5) * 5);
+    refreshRangeLabels();
+    setStatus("region-status", `已采用当前视角：倾斜 ${$("orbit-tilt").value}°（朝向跟随地图方向）`);
   });
   $("region-transition").addEventListener("change", (e) => {
     s.transition = e.target.value;
@@ -1365,7 +1308,6 @@ export function createRegionMode({
   };
   $("date-layout").replaceChildren(...Object.entries(DATE_LAYOUTS).map(([value, label]) => new Option(label, value)));
   $("date-format").replaceChildren(...Object.entries(DATE_FORMATS).map(([value, label]) => new Option(label, value)));
-  $("date-pos").replaceChildren(...Object.entries(DATE_POSITIONS).map(([value, label]) => new Option(label, value)));
   $("date-effect").replaceChildren(...Object.entries(TEXT_EFFECTS).map(([value, label]) => new Option(label, value)));
   for (const [prefix, onId] of STYLED_TEXT) {
     $(`${prefix}-effect`).replaceChildren(...Object.entries(TEXT_EFFECTS).map(([value, label]) => new Option(label, value)));
@@ -1457,10 +1399,13 @@ export function createRegionMode({
   }
   $("region-draw").addEventListener("click", () => setDrawing(!s.drawing));
   $("region-clear").addEventListener("click", clearExtent);
+  $("region-source").addEventListener("click", (event) => {
+    const btn = event.target.closest("button[data-source]");
+    if (btn) chooseSource(btn.dataset.source);
+  });
   $("region-preview").addEventListener("click", preview);
   $("region-preview-close").addEventListener("click", stopPreview);
   $("region-export").addEventListener("click", exportVideo);
-  $("region-render-cancel")?.addEventListener("click", () => s.renderAbort?.abort());
 
   // ------------------------------------------------------------ saved projects (browser storage)
 
@@ -1484,6 +1429,13 @@ export function createRegionMode({
     for (const btn of $(id).querySelectorAll("button")) btn.classList.toggle("active", Object.values(btn.dataset)[0] === value);
   }
 
+  /** Chooses the video kind from code (not by the user), as the view's dimension changes. */
+  function setKind(kind) {
+    s.kind = kind;
+    setSegment("region-kind", kind);
+    $("orbit-settings").hidden = kind !== "orbit";
+  }
+
   function setSlider(id, key, value) {
     s[key] = Number(value);
     $(id).value = s[key];
@@ -1492,7 +1444,7 @@ export function createRegionMode({
 
   function saveProject() {
     if (s.busy) return;
-    if (!hasFrame()) {
+    if (!s.extent) {
       setStatus("region-status", "请先框选区域再保存项目", "error");
       return;
     }
@@ -1500,9 +1452,15 @@ export function createRegionMode({
     const suggested = $("project-select").value || overlay.main.text.trim() || `区域 ${new Date().toISOString().slice(0, 10)}`;
     const name = window.prompt("项目名称（同名会覆盖）", suggested)?.trim();
     if (!name) return;
+    const { xmin, ymin, xmax, ymax } = s.extent;
+    // A 3D frame is a screen rectangle; the project keeps the 2D frame that was set aside for it, plus the size.
+    const { cx, cy, u, v, hw, hh } = s.frame.screen && s.frame2d ? s.frame2d : s.frame;
     const project = {
       name,
       savedAt: new Date().toISOString(),
+      extent: { xmin, ymin, xmax, ymax },
+      frame: { cx, cy, u, v, hw, hh },
+      screenScale: s.screenScale,
       ratio: s.ratio,
       res: s.res,
       kind: s.kind,
@@ -1510,41 +1468,19 @@ export function createRegionMode({
       fadeMs: s.fadeMs,
       endHoldMs: s.endHoldMs,
       transition: s.transition,
+      orbitMotion: $("orbit-motion").value,
+      orbitTilt: Number($("orbit-tilt").value),
+      orbitSweep: Number($("orbit-sweep").value),
       overlay,
       excluded: [...s.excluded],
     };
-    if (is3D() && s.frame3d) {
-      const { nx, ny, nw, nh, camera, ring, extent } = s.frame3d;
-      project.dimension = "3d";
-      project.frame3d = { nx, ny, nw, nh, camera, ring, extent };
-    } else {
-      const { cx, cy, width, height, rotation } = s.frame;
-      const { xmin, ymin, xmax, ymax } = s.extent;
-      project.dimension = "2d";
-      project.frame = { cx, cy, width, height, rotation };
-      project.extent = { xmin, ymin, xmax, ymax };
-    }
     for (const [id, key] of DECOR_CHECKS) project[key] = $(id).checked;
     localStorage.setItem(PROJECTS_KEY, JSON.stringify([project, ...loadProjects().filter((p) => p.name !== name)]));
     renderProjects(name);
     setStatus("region-status", `已保存项目「${name}」`);
   }
 
-  function readSavedFrame3d(p) {
-    const f = p.frame3d;
-    if (!f) return null;
-    const cam = f.camera;
-    if (![f.nx, f.ny, f.nw, f.nh].every(Number.isFinite) || f.nw <= 0 || f.nh <= 0) return null;
-    if (!cam || ![cam.cx, cam.cy, cam.scale].every(Number.isFinite) || cam.scale <= 0) return null;
-    if (!f.extent || ![f.extent.xmin, f.extent.ymin, f.extent.xmax, f.extent.ymax].every(Number.isFinite)) return null;
-    if (!Array.isArray(f.ring) || f.ring.length < 4) return null;
-    return {
-      ...f,
-      camera: { ...cam, heading: Number(cam.heading) || 0, tilt: Number(cam.tilt) || 0 },
-    };
-  }
-
-  async function openProject() {
+  function openProject() {
     const p = loadProjects().find((x) => x.name === $("project-select").value);
     if (!p || s.busy) return;
     stopPreview();
@@ -1553,8 +1489,14 @@ export function createRegionMode({
     setSegment("region-ratio", s.ratio);
     s.res = p.res === 720 ? 720 : 1080;
     setSegment("region-res", String(s.res));
-    s.kind = p.kind === "compare" ? "compare" : "sequence";
+    s.kind = ["compare", "orbit"].includes(p.kind) ? p.kind : "sequence";
     setSegment("region-kind", s.kind);
+    $("orbit-settings").hidden = s.kind !== "orbit";
+    $("orbit-motion").value = CAMERA_MOTIONS[p.orbitMotion] ? p.orbitMotion : "orbit";
+    $("orbit-tilt").value = p.orbitTilt ?? 60;
+    $("orbit-sweep").value = p.orbitSweep ?? 120;
+    showMotion();
+    refreshRangeLabels();
     setSlider("region-hold", "holdMs", p.holdMs ?? 1500);
     setSlider("region-fade", "fadeMs", p.fadeMs ?? 800);
     setSlider("region-endhold", "endHoldMs", p.endHoldMs ?? 1000);
@@ -1563,41 +1505,14 @@ export function createRegionMode({
     for (const [id, key] of DECOR_CHECKS) $(id).checked = Boolean(p[key]);
     writeOverlayToUI(p.overlay);
     s.pendingExcluded = new Set(p.excluded ?? []);
-    const frame3d = readSavedFrame3d(p);
-    if (frame3d) {
-      if (!is3D() && set3D) await set3D(true);
-      if (!is3D()) {
-        setStatus("region-status", "打开三维项目需要切换到三维模式", "error");
-        return;
-      }
-      useFrame3d(frame3d, { goTo: true });
-      return;
-    }
-    const readFrame = () => {
-      const f = p.frame;
-      if (f && [f.cx, f.cy, f.width, f.height].every(Number.isFinite) && f.width > 0 && f.height > 0) {
-        return { ...f, rotation: Number(f.rotation) || 0 };
-      }
-      // Projects saved before rotated frames existed only stored a north-up extent.
-      if (p.extent && [p.extent.xmin, p.extent.ymin, p.extent.xmax, p.extent.ymax].every(Number.isFinite)) {
-        return {
-          cx: (p.extent.xmin + p.extent.xmax) / 2,
-          cy: (p.extent.ymin + p.extent.ymax) / 2,
-          width: p.extent.xmax - p.extent.xmin,
-          height: p.extent.ymax - p.extent.ymin,
-          rotation: 0,
-        };
-      }
-      return null;
-    };
-    const frame = readFrame();
-    if (!frame) return;
-    if (is3D() && set3D) await set3D(false);
-    if (is3D()) {
-      setStatus("region-status", "打开三维项目需要切换到三维模式", "error");
-      return;
-    }
+    // Older projects only saved the box; those frames are drawn along the current screen directions.
+    const frame = p.frame ?? frameFromExtent(new Extent({ ...p.extent, spatialReference: view.spatialReference }));
+    s.screenScale = Math.min(MAX_SCREEN_SCALE, Math.max(MIN_SCREEN_SCALE, Number(p.screenScale) || 1));
+    s.source = "screen";
     useFrame(frame, { goTo: true });
+    // In 3D the project's frame is set aside and the screen rectangle is found again at its saved size.
+    if (view.type === "3d") refresh3dFrame({ force: true });
+    updateSourceChoices();
   }
 
   function deleteProject() {
@@ -1617,81 +1532,40 @@ export function createRegionMode({
 
   return {
     activate() {
-      s.active = true;
-      layer.visible = !is3D();
-      if (is3D()) {
-        drawFrame(null);
-        paintFrame3d();
-      } else {
-        show3dRect(null);
-        if (s.frame) drawFrame(s.frame);
-      }
+      layer.visible = true;
     },
     deactivate() {
-      s.active = false;
       setDrawing(false);
       stopPreview();
       layer.visible = false;
-      show3dRect(null);
     },
-    /** Clears the selection when the map switches between 2D MapView and 3D SceneView. */
-    onViewChange() {
-      stopPreview();
-      s.abort?.abort();
-      s.abort = null;
-      setFrame(null);
-      setFrame3d(null);
-      s.level = null;
-      s.frames = [];
-      s.excluded.clear();
-      s.rendered.clear();
-      s.renderKey = "";
-      setDrawing(false);
-      drawFrame(null);
-      show3dRect(null);
-      renderList();
-      describeExtent();
-      setStatus("region-status", "");
-      layer.visible = s.active && !is3D();
-      if (is3D() && s.active) paintFrame3d();
-    },
-    /** Re-anchors the 3D viewfinder to the ground under it after the camera stops moving. */
-    onStationary() {
-      if (!is3D() || !s.frame3d || !s.active || s.drawing || s.busy || s.player || edit || drag3d) return;
-      const cur = capture3DCamera?.();
-      const cam = s.frame3d.camera;
-      if (!cur || !cam) return;
-      const dh = Math.abs(((cur.heading - cam.heading + 540) % 360) - 180);
-      const moved =
-        Math.hypot(cur.cx - cam.cx, cur.cy - cam.cy) > Math.max(1, cur.scale * 0.0002) ||
-        Math.abs(cur.scale - cam.scale) / Math.max(cur.scale, 1) > 0.002 ||
-        dh > 0.2 ||
-        Math.abs(cur.tilt - cam.tilt) > 0.2;
-      if (!moved) return;
-      const built = buildFrame3d(rect3dPixels(s.frame3d));
-      if (!built) {
-        s.abort?.abort();
-        setFrame3d(null);
-        show3dRect(null);
-        s.frames = [];
-        s.level = null;
-        renderList();
-        setStatus("region-info", "框选范围包含天空或超出地面，请调低倾斜角度后重新框选。", "error");
+    /** Frames a capture footprint the user clicked on the map. */
+    frameFootprint(extent) {
+      if (s.busy || s.drawing) return;
+      // In 3D the frame stays on the screen centre, so the click moves the view to the footprint instead.
+      if (view.type === "3d") {
+        view.goTo(extent.expand(1.25)).catch(() => {});
         return;
       }
-      useFrame3d(built);
-    },
-    /** Frames a capture footprint the user clicked on the map (2D only). */
-    frameFootprint(extent) {
-      if (is3D() || s.busy || s.drawing) return;
-      useFrame(fitToRatio(extent), { goTo: true });
+      useFrame(frameFromExtent(fitToRatio(extent)), { goTo: true });
     },
     get drawing() {
       return s.drawing;
     },
+    get frame() {
+      return s.frame;
+    },
+    /** Call when the view moves: the map turns (2D rotation or 3D heading), or the 3D camera moves. */
+    viewChanged,
+    /** Call before the view switches between 2D and 3D. */
+    dimensionChanging,
+    /** Call after the view switched between 2D and 3D. */
+    dimensionChanged,
+    /** Where a 3D view should look (the 2D frame's centre), or null. */
+    preferredCentre,
     /** Whether screen (x, y) is on the drawn frame, where clicks should not re-frame a footprint. */
     isOnFrame(x, y) {
-      return is3D() ? Boolean(frameHit3d(x, y)) : Boolean(frameHit(x, y));
+      return Boolean(frameHit(x, y));
     },
     get busy() {
       return s.busy && !s.player;

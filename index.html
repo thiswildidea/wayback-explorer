@@ -5,9 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>影像时光机 · Wayback Explorer</title>
     <link rel="stylesheet" href="https://js.arcgis.com/4.34/esri/themes/dark/main.css" />
-    <link rel="stylesheet" href="style.css?v=7" />
+    <link rel="stylesheet" href="style.css" />
     <script src="https://js.arcgis.com/4.34/"></script>
-    <script type="module" src="app.js?v=21"></script>
+    <script type="module" src="app.js"></script>
   </head>
   <body>
     <div id="app">
@@ -31,10 +31,6 @@
         <button class="mode-btn" data-mode="download" title="影像下载（拼接 GeoTIFF）">
           <svg viewBox="0 0 24 24"><path d="M12 3v12" /><path d="m7 10 5 5 5-5" /><path d="M4 17v3h16v-3" /></svg>
           <span>下载</span>
-        </button>
-        <button id="toggle-3d" class="mode-btn view-toggle" type="button" title="切换到三维模式（加载 ArcGIS Online 地形）" aria-pressed="false">
-          <svg viewBox="0 0 24 24"><path d="M12 2 3 7v10l9 5 9-5V7l-9-5Z" /><path d="m3 7 9 5 9-5" /><path d="M12 12v10" /></svg>
-          <span id="toggle-3d-label">3D</span>
         </button>
       </nav>
 
@@ -76,7 +72,7 @@
           </div>
           <details class="hint-fold">
             <summary>使用提示</summary>
-            <p class="hint">鼠标停在列表或时间轴上可预览，点击切换。点击地图查看拍摄日期、来源与分辨率。键盘 ← → 切换版本。按住鼠标右键拖动（触屏双指扭转）可旋转地图，用地图左上角的指北控件调整角度或复位正北。左侧栏底部 3D 按钮可一键切换到三维模式（同时加载 ArcGIS Online 地形），三维下右键拖动可旋转和倾斜视角。</p>
+            <p class="hint">鼠标停在列表或时间轴上可预览，点击切换。点击地图查看拍摄日期、来源与分辨率。键盘 ← → 切换版本。</p>
           </details>
           <div class="list-block">
             <div id="release-list" class="list"></div>
@@ -99,7 +95,14 @@
               <button id="region-clear" class="btn" type="button" hidden>✕ 取消选择</button>
             </div>
             <div id="region-info" class="status"></div>
-            <p class="hint">也可以直接点击框外的某块拍摄范围，自动按比例框住它。框选后拖动框内部可移动，拖动四个角可按比例缩放，松手后重新分析。地图旋转后框选框仍按屏幕方向对齐（选 9:16 就是屏幕上的竖框），导出的视频保持相同的旋转朝向，指北针随朝向旋转。三维模式下同样可以直接拉框：按 9:16 / 16:9 / 1:1 在倾斜的三维视图上框选，数据分析和预览、导出视频都保持三维视角（逐帧渲染，速度比二维慢，可随时取消）。</p>
+            <div id="region-source-row" class="source-row" hidden>
+              <span title="粉色虚线是二维框在地面的位置">三维中分析和预览用</span>
+              <div class="seg seg-compact" id="region-source">
+                <button class="active" data-source="screen" title="屏幕中央的三维框，拍摄三维视角视频">三维框</button>
+                <button data-source="map" title="之前在二维里框选的区域（地面），按平面画面预览和导出">二维框</button>
+              </div>
+            </div>
+            <p class="hint">也可以直接点击框外的某块拍摄范围，自动按比例框住它。框选后拖动框内部可移动，拖动四个角可按比例缩放，松手后重新分析。</p>
             <div class="project-row">
               <select id="project-select" title="已保存的项目"></select>
               <button id="project-open" class="btn" type="button">打开</button>
@@ -116,6 +119,7 @@
             <div class="seg" id="region-kind">
               <button class="active" data-kind="sequence">延时序列</button>
               <button data-kind="compare">前后对比</button>
+              <button data-kind="orbit">三维视角</button>
             </div>
             <div class="seg" id="region-res">
               <button data-res="720">720p</button>
@@ -149,6 +153,25 @@
               <label class="check"><input type="checkbox" id="region-compass" /> 指北针和比例尺</label>
             </div>
             <p class="hint">前后对比只用勾选的第一帧和最后一帧，不使用停留、过渡和推镜设置。</p>
+            <div id="orbit-settings" hidden>
+              <label class="field">
+                <span>镜头运动</span>
+                <select id="orbit-motion"></select>
+              </label>
+              <label class="field range">
+                <span>倾斜角 <strong data-for="orbit-tilt">60</strong>°</span>
+                <input type="range" id="orbit-tilt" min="0" max="80" step="5" value="60" />
+              </label>
+              <label class="field range" id="orbit-sweep-field">
+                <span>环绕角度 <strong data-for="orbit-sweep">120</strong>°</span>
+                <input type="range" id="orbit-sweep" min="0" max="360" step="10" value="120" />
+              </label>
+              <div class="btn-row">
+                <button type="button" class="btn" id="orbit-use-view">使用当前三维视角</button>
+              </div>
+              <p class="hint" id="orbit-motion-hint"></p>
+              <p class="hint">在三维地形上逐期切换影像。地形高度按地图左上角的「地形夸张」设置。预览或导出前要先逐张拍摄三维画面，期间地图会自动切到三维并移动镜头，请不要操作地图。拍好的画面会保留，预览后再导出不用重拍；改了镜头、地形夸张或勾选的期次才会重拍。</p>
+            </div>
           </details>
           <details class="card card-fold" id="region-margins-card">
             <summary class="card-label">安全边距（防止被平台按钮遮挡）</summary>
@@ -161,7 +184,7 @@
               <button type="button" class="btn" id="margin-preset-short">竖屏短视频</button>
             </div>
             <label class="check title-enable"><input type="checkbox" id="margin-guide" checked /> 预览时显示安全区参考线，可在画面上拖动调整（导出视频不显示）</label>
-            <p class="hint">单位是像素，按 1080 宽的画面计算，720p 会自动等比缩小。标题、拍摄日期、进度条、指北针、比例尺和片头片尾文字都会放在边距以内。抖音、快手等竖屏平台右侧有点赞评论按钮、底部有文案，可先用「竖屏短视频」预设，再对照预览微调。</p>
+            <p class="hint">单位是像素，按 1080 宽的画面计算，720p 会自动等比缩小。标题、拍摄日期、进度条、指北针、比例尺、片头片尾文字和数据来源都会放在边距以内。抖音、快手等竖屏平台右侧有点赞评论按钮、底部有文案，可先用「竖屏短视频」预设，再对照预览微调。</p>
           </details>
           <details class="card card-fold" id="region-date-card">
             <summary class="card-label">拍摄日期样式</summary>
@@ -169,10 +192,7 @@
               <label class="field grow"><span>样式</span><select id="date-layout"></select></label>
               <label class="field grow"><span>日期格式</span><select id="date-format"></select></label>
             </div>
-            <div class="style-row">
-              <label class="field grow"><span>屏幕位置</span><select id="date-pos"></select></label>
-              <label class="field grow"><span>标签文字</span><input type="text" id="date-label" value="拍摄日期" maxlength="20" /></label>
-            </div>
+            <label class="field"><span>标签文字（留空不显示）</span><input type="text" id="date-label" value="拍摄日期" maxlength="20" /></label>
             <div class="style-row">
               <label class="field grow"><span>颜色</span><input type="color" id="date-color" value="#ffffff" /></label>
               <label class="field grow"><span>字号 <strong data-for="date-size">64</strong></span><input type="range" id="date-size" min="36" max="120" value="64" /></label>
@@ -181,7 +201,7 @@
               <label class="field grow"><span>字体</span><select id="date-font" class="font-select"></select></label>
               <label class="field grow"><span>日期艺术字</span><select id="date-effect"></select></label>
             </div>
-            <p class="hint">颜色、字体和艺术字用于深色卡片、毛玻璃、强调条、胶囊、无底大字；日历牌、印章、数码屏使用各自固定的配色。屏幕位置可选左上、上中、右上、左下、下中、右下，默认下中（时间轴上方）；选上方时注意避开主副标题和指北针。制作者显示在日期下方。</p>
+            <p class="hint">颜色、字体和艺术字用于深色卡片、毛玻璃、强调条、胶囊、无底大字；日历牌、印章、数码屏使用各自固定的配色。制作者显示在日期下方。</p>
           </details>
           <details class="card card-fold" id="region-cards-card">
             <summary class="card-label">片头片尾</summary>
@@ -262,7 +282,7 @@
                 <label class="field grow"><span>艺术字效果</span><select id="title-sub-effect" class="effect-select"></select></label>
               </div>
             </details>
-            <p class="hint">主副标题在画面上方居中；拍摄日期的屏幕位置可在「拍摄日期样式」里设置，默认在时间轴上方居中。预览或导出时可实时修改主副标题和制作者。</p>
+            <p class="hint">主副标题在画面上方居中；拍摄日期在时间轴上方居中。预览或导出时可实时修改主副标题和制作者。</p>
           </details>
           </div>
           <div class="panel-footer">
@@ -283,7 +303,7 @@
               <button id="dl-clear" class="btn" type="button" hidden>✕ 取消选择</button>
             </div>
             <div id="dl-info" class="status"></div>
-            <p class="hint">长宽比不限。框选后拖动框内部可移动，拖动四个角可调整大小。旋转视角下同样可框选和调整，GeoTIFF 始终按正北对齐的范围导出。</p>
+            <p class="hint">长宽比不限。框选后拖动框内部可移动，拖动四个角可调整大小。</p>
           </div>
           <div class="card">
             <div class="card-label">影像版本</div>
@@ -320,14 +340,24 @@
               <select id="swipe-trailing"></select>
             </label>
           </div>
-          <div class="card">
-            <div class="card-label">分隔方向</div>
-            <div class="seg" id="swipe-direction">
-              <button class="active" data-dir="horizontal">左右</button>
-              <button data-dir="vertical">上下</button>
+          <div id="swipe-2d">
+            <div class="card">
+              <div class="card-label">分隔方向</div>
+              <div class="seg" id="swipe-direction">
+                <button class="active" data-dir="horizontal">左右</button>
+                <button data-dir="vertical">上下</button>
+              </div>
             </div>
+            <p class="hint">拖动地图上的分隔条进行对比。点击地图查看所点一侧影像的元数据。</p>
           </div>
-          <p class="hint">拖动地图上的分隔条进行对比。点击地图查看所点一侧影像的元数据。</p>
+          <div id="swipe-3d" class="card" hidden>
+            <div class="card-label">三维对比</div>
+            <label class="field range">
+              <span>右侧影像 <strong data-for="swipe-fade">50</strong>%</span>
+              <input type="range" id="swipe-fade" min="0" max="100" value="50" />
+            </label>
+            <p class="hint">三维下没有分隔条：拖动滑块，让右侧（较新）的影像在左侧影像上逐渐显现。0% 只看左侧影像，100% 只看右侧影像。</p>
+          </div>
           </div>
         </section>
 
@@ -366,12 +396,26 @@
 
       <main id="map-wrap">
         <div id="viewDiv"></div>
-        <svg id="region-frame3d-mask" class="region-frame3d-mask" hidden aria-hidden="true"><path id="region-frame3d-mask-path" fill="rgba(0,0,0,0.42)" fill-rule="evenodd" d="" /></svg>
-        <div id="region-frame3d" class="region-frame3d" hidden aria-hidden="true">
-          <i class="corner nw"></i><i class="corner ne"></i><i class="corner se"></i><i class="corner sw"></i>
+        <div id="dim-toggle" class="seg dim-toggle" title="二维 / 三维（三维时影像贴在地形上，可倾斜和旋转）">
+          <button class="active" data-dim="2d">2D</button>
+          <button data-dim="3d">3D</button>
         </div>
-        <div id="swipe3d" hidden><div id="swipe3d-leading"></div></div>
-        <div id="swipe3d-divider" hidden title="拖动分隔条对比影像"></div>
+        <label id="terrain-ctl" class="terrain-ctl" title="把地形高度放大若干倍，平原地区也能看出起伏；0 为关闭地形">
+          <span>地形夸张</span>
+          <input type="range" id="terrain-exaggeration" min="0" max="10" step="0.5" value="1" />
+          <strong id="terrain-label">× 1.0</strong>
+        </label>
+        <div id="rotate-ctl" class="rotate-ctl" title="二维地图旋转">
+          <button id="rotate-left" title="逆时针旋转 15°">↺</button>
+          <button id="rotate-north" class="rotate-north" title="回到正北">正北</button>
+          <button id="rotate-right" title="顺时针旋转 15°">↻</button>
+        </div>
+        <div id="screen-frame" class="screen-frame" hidden>
+          <span class="screen-handle" data-corner="tl" title="拖动改变大小（双击恢复）"></span>
+          <span class="screen-handle" data-corner="tr" title="拖动改变大小（双击恢复）"></span>
+          <span class="screen-handle" data-corner="br" title="拖动改变大小（双击恢复）"></span>
+          <span class="screen-handle" data-corner="bl" title="拖动改变大小（双击恢复）"></span>
+        </div>
         <div id="badge" class="badge" hidden></div>
         <div id="swipe-badge-a" class="badge side a" hidden></div>
         <div id="swipe-badge-b" class="badge side b" hidden></div>
@@ -383,13 +427,6 @@
           <aside id="preview-editor" class="preview-editor" aria-label="预览时编辑画面文字">
             <p class="hint">预览循环播放，修改下面的文字和样式会立刻显示在画面上。勾选「显示安全区参考线」后，可以直接在画面上拖动黄色虚线的四条边调整边距。</p>
           </aside>
-        </div>
-        <div id="region-render-cover" class="render-cover" hidden>
-          <div class="box">
-            <div class="spinner"></div>
-            <div id="region-render-cover-text">正在渲染三维画面…</div>
-            <button id="region-render-cancel" class="btn" type="button">取消</button>
-          </div>
         </div>
         <div class="map-dock">
           <div id="fp-legend" class="legend" hidden></div>
@@ -405,10 +442,6 @@
               <label><input type="checkbox" id="fp-toggle" checked /> 拍摄范围</label>
               <label><input type="checkbox" id="ref-toggle" checked /> 地名标注</label>
               <label><input type="checkbox" id="yu-toggle" /> 年度更新</label>
-              <div class="terrain-exag" id="terrain-exag-row" hidden title="三维地形垂直夸张，拖动松开后应用（1× 为真实地形）">
-                <span>地形夸张 <strong id="terrain-exag-label">1×</strong></span>
-                <input type="range" id="terrain-exag" min="1" max="8" step="0.5" value="1" aria-label="地形夸张倍数" />
-              </div>
             </div>
           </div>
         </div>

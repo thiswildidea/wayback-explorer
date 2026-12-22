@@ -1,6 +1,6 @@
 // Compares what the Wayback releases contain inside an area, based on their capture metadata.
 
-import { queryFootprints, getChangedReleasesInExtent } from "./wayback.js";
+import { queryFootprints, getReleaseLevelsInExtent } from "./wayback.js";
 
 // Captures covering less than this share of the area are seams and generalisation noise, not real content.
 const MIN_SHARE = 0.003;
@@ -18,38 +18,46 @@ const CONCURRENCY = 8;
 /**
  * @typedef {Object} ReleaseCaptures
  * @property {import("./wayback.js").Release} release
+ * @property {number} level       zoom level whose tiles of this release were queried
  * @property {Capture[]|null} captures largest first; null when the query failed
  */
 
-/** @param {{Polygon: any, clipOperator: any, areaOperator: any, intersectionOperator: any}} sdk ArcGIS modules used for the geometry */
-export function createRegionAnalyzer({ Polygon, clipOperator, areaOperator, intersectionOperator }) {
+/** @param {{Polygon: any, clipOperator: any, intersectionOperator: any, areaOperator: any, unionOperator: any}} sdk ArcGIS modules used for the geometry */
+export function createRegionAnalyzer({ Polygon, clipOperator, intersectionOperator, areaOperator, unionOperator }) {
   const cache = new Map();
 
-  function summarize(features, extent, clipPolygon) {
-    const total = clipPolygon ? Math.abs(areaOperator.execute(clipPolygon)) : extent.width * extent.height;
-    if (!total) return [];
+  /** `region` is an Extent, or a Polygon for a rotated frame, whose area the geometry engine works out. */
+  function summarize(features, region) {
+    const total = typeof region.width === "number" ? region.width * region.height : Math.abs(areaOperator.execute(region));
     const byKey = new Map();
     for (const f of features) {
       const polygon = new Polygon({ rings: f.rings, spatialReference: { wkid: 3857 } });
-      const clipped = clipPolygon ? intersectionOperator.execute(polygon, clipPolygon) : clipOperator.execute(polygon, extent);
+      // clipOperator only takes an Extent; a rotated frame needs a polygon intersection.
+      const clipped = typeof region.width === "number" ? clipOperator.execute(polygon, region) : intersectionOperator.execute(polygon, region);
       if (!clipped) continue;
-      const share = Math.abs(areaOperator.execute(clipped)) / total;
-      if (share < MIN_SHARE) continue;
       const key = `${f.date}|${f.provider}|${f.resolution}`;
-      const capture = byKey.get(key) ?? { key, date: f.date, provider: f.provider, resolution: f.resolution, share: 0 };
-      capture.share += share;
+      const capture = byKey.get(key) ?? { key, date: f.date, provider: f.provider, resolution: f.resolution, parts: [] };
+      capture.parts.push(clipped);
       byKey.set(key, capture);
     }
-    return [...byKey.values()].sort((a, b) => b.share - a.share);
+    // One capture can come as overlapping polygons; adding their areas would count the overlap twice.
+    const captures = [];
+    for (const { parts, ...capture } of byKey.values()) {
+      const area = parts.length > 1 ? unionOperator.executeMany(parts) : parts[0];
+      const share = Math.min(1, Math.abs(areaOperator.execute(area)) / total);
+      if (share >= MIN_SHARE) captures.push({ ...capture, share });
+    }
+    return captures.sort((a, b) => b.share - a.share);
   }
 
-  function capturesIn(release, extent, level, generalize, signal, clipPolygon) {
+  function capturesIn(release, extent, level, generalize, signal, region) {
     const { xmin, ymin, xmax, ymax } = extent;
-    const shape = clipPolygon ? clipPolygon.rings[0].map((p) => `${Math.round(p[0])},${Math.round(p[1])}`).join(";") : "";
-    const key = [release.releaseNum, level, xmin, ymin, xmax, ymax].map((v) => Math.round(v)).join("|") + (shape ? `|${shape}` : "");
+    // A rotated region shares its bounding box with others, so its corners are part of the key.
+    const shape = region.width === undefined ? `|${region.rings[0].flat().map(Math.round).join(",")}` : "";
+    const key = [release.releaseNum, level, xmin, ymin, xmax, ymax].map((v) => Math.round(v)).join("|") + shape;
     if (!cache.has(key)) {
       const promise = queryFootprints(release, extent, level, generalize, signal).then(({ features }) =>
-        summarize(features, extent, clipPolygon),
+        summarize(features, region),
       );
       promise.catch(() => cache.delete(key));
       cache.set(key, promise);
@@ -58,30 +66,28 @@ export function createRegionAnalyzer({ Polygon, clipOperator, areaOperator, inte
   }
 
   /**
-   * Queries every release's captures inside `extent`.
-   * @param {import("./wayback.js").Release[]} releases
+   * Queries the captures of every (release, level) pair inside `extent`.
+   * @param {Array<{release: import("./wayback.js").Release, level: number}>} jobs
    * @param {import("@arcgis/core/geometry/Extent").default} extent Web Mercator
-   * @param {number} level zoom level whose metadata describes the pixels that will be shown
    * @param {number} generalize metres
-   * @returns {Promise<ReleaseCaptures[]>} in the order of `releases`
+   * @returns {Promise<ReleaseCaptures[]>} in the order of `jobs`
    */
-  async function analyze(releases, extent, level, generalize, { signal, onProgress, clipPolygon } = {}) {
-    const results = new Array(releases.length);
+  async function analyze(jobs, extent, generalize, { signal, onProgress, region = extent } = {}) {
+    const results = new Array(jobs.length);
     let next = 0;
     let done = 0;
     async function worker() {
-      while (next < releases.length) {
+      while (next < jobs.length) {
         const i = next++;
+        const { release, level } = jobs[i];
         try {
-          results[i] = {
-            release: releases[i],
-            captures: await capturesIn(releases[i], extent, level, generalize, signal, clipPolygon),
-          };
+          results[i] = { release, level, captures: await capturesIn(release, extent, level, generalize, signal, region) };
         } catch (err) {
           if (signal?.aborted) throw err;
-          results[i] = { release: releases[i], captures: null };
+          console.warn(`footprints of ${release.releaseNum} at ${level} failed:`, err?.message ?? err);
+          results[i] = { release, level, captures: null };
         }
-        onProgress?.(++done, releases.length);
+        onProgress?.(++done, jobs.length);
       }
     }
     await Promise.all(Array.from({ length: CONCURRENCY }, worker));
@@ -89,53 +95,57 @@ export function createRegionAnalyzer({ Polygon, clipOperator, areaOperator, inte
   }
 
   /**
-   * Finds the releases whose tiles changed inside `extent` (fast tilemap requests), then reads the capture
-   * metadata of those releases only. Metadata services of old releases can take tens of seconds each,
-   * so this is much quicker than querying all of them.
+   * Finds every release with its own tiles inside `extent` at every level (fast tilemap requests), then
+   * reads the capture metadata of each (release, level) pair. Old releases answer slowly, so only the
+   * pairs that actually carry tiles are queried.
    * @param {(phase: "tiles"|"metadata", done: number, total?: number) => void} [onProgress]
-   * @param {import("@arcgis/core/geometry/Polygon").default} [options.clipPolygon] 3D 框选地面多边形，只统计落在里面的瓦片
-   * @returns {Promise<{results: ReleaseCaptures[], level: number}>} results newest first
+   * @returns {Promise<{results: ReleaseCaptures[], level: number}>} results newest first; level is the deepest with tiles
    */
-  async function analyzeArea(releases, extent, zoom, generalize, { signal, onProgress, clipPolygon } = {}) {
+  async function analyzeArea(releases, extent, generalize, { signal, onProgress, region } = {}) {
     let requests = 0;
-    const { releases: candidates, level } = await getChangedReleasesInExtent(releases, extent, zoom, {
+    const entries = await getReleaseLevelsInExtent(releases, extent, {
       signal,
       onRequest: () => onProgress?.("tiles", ++requests),
     });
-    const results = await analyze(candidates, extent, level, generalize, {
+    const jobs = entries.flatMap(({ release, levels }) => levels.map((level) => ({ release, level })));
+    const results = await analyze(jobs, extent, generalize, {
       signal,
-      clipPolygon,
+      region,
       onProgress: (done, total) => onProgress?.("metadata", done, total),
     });
+    const level = jobs.reduce((deepest, j) => Math.max(deepest, j.level), 0);
     return { results, level };
   }
 
   return { analyze, analyzeArea };
 }
 
-const signature = (captures) =>
-  captures
-    .map((c) => c.key)
-    .sort()
-    .join(";");
+const signature = (captures) => [...new Set(captures.map((c) => c.date ?? "?"))].sort().join(";");
+
+// Of two results showing the same captures, the one drawn from the finer level is the better picture.
+const finer = (a, b) => {
+  if (a.level !== b.level) return a.level > b.level;
+  return (a.captures[0].resolution ?? Infinity) < (b.captures[0].resolution ?? Infinity);
+};
 
 /**
- * Releases at which the set of captures inside the area changed, oldest first. The oldest release with
- * data is always included as the starting point.
+ * One result per distinct imagery inside the area, ordered by capture date (oldest first). Results with the
+ * same captures are merged into the one drawn from the finest level, else the newest release.
  * @param {ReleaseCaptures[]} results newest first
  * @returns {ReleaseCaptures[]}
  */
 export function captureChanges(results) {
-  const changes = [];
-  let previous = null;
-  for (let i = results.length - 1; i >= 0; i--) {
-    const { captures } = results[i];
-    if (!captures || !captures.length) continue;
-    const sig = signature(captures);
-    if (sig !== previous) changes.push(results[i]);
-    previous = sig;
+  const bySignature = new Map();
+  for (const result of results) {
+    if (!result.captures?.length) continue;
+    const sig = signature(result.captures);
+    const kept = bySignature.get(sig);
+    if (!kept || finer(result, kept)) bySignature.set(sig, result);
   }
-  return changes;
+  const mainDate = (r) => r.captures[0].date ?? "";
+  return [...bySignature.values()].sort(
+    (a, b) => mainDate(a).localeCompare(mainDate(b)) || a.release.date.localeCompare(b.release.date),
+  );
 }
 
 /**
