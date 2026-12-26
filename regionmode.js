@@ -13,6 +13,7 @@ import {
   TEXT_EFFECTS,
   DATE_LAYOUTS,
   DATE_FORMATS,
+  DATE_POSITIONS,
   DEFAULT_DATE_STYLE,
 } from "./regionvideo.js";
 import { ORBIT_FPS, CAMERA_MOTIONS, screenArea } from "./orbitvideo.js";
@@ -176,6 +177,7 @@ export function createRegionMode({ view, layer, sdk, analyzer, getReleases, show
       date: {
         layout: $("date-layout").value,
         format: $("date-format").value,
+        pos: $("date-pos").value,
         label: $("date-label").value,
         color: $("date-color").value,
         font: $("date-font").value,
@@ -189,6 +191,7 @@ export function createRegionMode({ view, layer, sdk, analyzer, getReleases, show
     const style = { ...DEFAULT_DATE_STYLE, ...date };
     $("date-layout").value = DATE_LAYOUTS[style.layout] ? style.layout : DEFAULT_DATE_STYLE.layout;
     $("date-format").value = DATE_FORMATS[style.format] ? style.format : DEFAULT_DATE_STYLE.format;
+    $("date-pos").value = DATE_POSITIONS[style.pos] ? style.pos : DEFAULT_DATE_STYLE.pos;
     $("date-label").value = style.label;
     $("date-color").value = style.color;
     $("date-font").value = style.font;
@@ -1308,6 +1311,7 @@ export function createRegionMode({ view, layer, sdk, analyzer, getReleases, show
   };
   $("date-layout").replaceChildren(...Object.entries(DATE_LAYOUTS).map(([value, label]) => new Option(label, value)));
   $("date-format").replaceChildren(...Object.entries(DATE_FORMATS).map(([value, label]) => new Option(label, value)));
+  $("date-pos").replaceChildren(...Object.entries(DATE_POSITIONS).map(([value, label]) => new Option(label, value)));
   $("date-effect").replaceChildren(...Object.entries(TEXT_EFFECTS).map(([value, label]) => new Option(label, value)));
   for (const [prefix, onId] of STYLED_TEXT) {
     $(`${prefix}-effect`).replaceChildren(...Object.entries(TEXT_EFFECTS).map(([value, label]) => new Option(label, value)));

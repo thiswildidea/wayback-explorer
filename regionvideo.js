@@ -588,10 +588,21 @@ export const DATE_FORMATS = {
   cnMonth: "2025年2月",
 };
 
+/** Screen positions of the date badge; keys are row (t/b) + column (l/c/r). */
+export const DATE_POSITIONS = {
+  tl: "左上",
+  tc: "上中",
+  tr: "右上",
+  bl: "左下",
+  bc: "下中",
+  br: "右下",
+};
+
 /**
  * @typedef {Object} DateStyle
  * @property {keyof DATE_LAYOUTS} layout
  * @property {keyof DATE_FORMATS} format
+ * @property {keyof DATE_POSITIONS} [pos]  screen position of the badge, default bottom centre
  * @property {string} label    text above the date; blank hides it
  * @property {string} color    #rrggbb, for the layouts that colour the date
  * @property {string} font
@@ -602,6 +613,7 @@ export const DATE_FORMATS = {
 export const DEFAULT_DATE_STYLE = {
   layout: "card",
   format: "dash",
+  pos: "bc",
   label: "拍摄日期",
   color: "#ffffff",
   font: DEFAULT_FONT,
@@ -628,16 +640,30 @@ function formatDate(iso, format) {
 }
 
 /**
- * Draws the capture date, its label and the author line in the chosen style, centred in the safe
- * area with its bottom edge at `bottom`.
+ * Draws the capture date, its label and the author line in the chosen style at the configured
+ * screen position. `bottom` is the default lower anchor (just above the timeline).
  */
 function drawDateBadge(ctx, area, isoDate, overlay, bottom) {
   const { u, cx } = area;
   const style = { ...DEFAULT_DATE_STYLE, ...overlay.date };
   const layout = DATE_LAYOUTS[style.layout] ? style.layout : "card";
+  const pos = DATE_POSITIONS[style.pos] ? style.pos : "bc";
   const date = formatDate(isoDate, style.format);
   const label = style.label?.trim() ?? "";
   const author = overlay.author?.trim() ? `制作：${overlay.author.trim()}` : "";
+  // Centre-x and bottom-y of the badge at the chosen screen position. Top rows hang the badge just
+  // inside the safe area's top edge; left/right columns keep a small inset and the badge is clamped
+  // so it never leaves the safe area.
+  const place = (w, h) => {
+    const inset = 20 * u;
+    const x =
+      pos.endsWith("l")
+        ? Math.min(area.x0 + inset + w / 2, area.x1 - w / 2)
+        : pos.endsWith("r")
+          ? Math.max(area.x1 - inset - w / 2, area.x0 + w / 2)
+          : cx;
+    return { x, bottom: pos.startsWith("t") ? area.y0 + inset + h : bottom };
+  };
   const maxWidth = area.x1 - area.x0;
   const s = style.size * u;
   const textFont = (size, weight = 400, font = DEFAULT_FONT) => `${weight} ${Math.round(size)}px ${font}`;
@@ -675,25 +701,32 @@ function drawDateBadge(ctx, area, isoDate, overlay, bottom) {
       const dateW = measure(date, textFont(dateSize, dateWeight, style.font));
       const h = Math.max(dateSize * 1.5, 60 * u);
       const w = labelW + gap + dateW + 56 * u;
-      const top = bottom - h - (author ? 36 * u : 0);
+      const p = place(w, h);
+      const top = p.bottom - h - (author ? 36 * u : 0);
       ctx.fillStyle = "rgba(10,14,19,0.75)";
-      roundedRect(ctx, cx - w / 2, top, w, h, h / 2);
-      const x0 = cx - w / 2 + 28 * u;
+      roundedRect(ctx, p.x - w / 2, top, w, h, h / 2);
+      const x0 = p.x - w / 2 + 28 * u;
       if (label) plainText(label, x0, top + (h - labelSize * 0.85) / 2, labelSize * 0.85, "rgba(255,255,255,0.72)", { align: "left" });
       styledDate(date, top + (h - dateSize) / 2, dateSize, x0 + labelW + gap + dateW / 2);
-      if (author) plainText(author, cx, top + h + 8 * u, authorSize, "rgba(255,255,255,0.9)", { shadow: true });
+      if (author) plainText(author, p.x, top + h + 8 * u, authorSize, "rgba(255,255,255,0.9)", { shadow: true });
       break;
     }
     case "plain": {
       const dateSize = s * 1.2;
+      const w = Math.max(
+        measure(date, textFont(dateSize, dateWeight, style.font)),
+        label ? measure(label, textFont(labelSize)) : 0,
+        author ? measure(author, textFont(authorSize)) : 0,
+      );
       const h = (label ? labelSize * 1.3 : 0) + dateSize * 1.25 + (author ? authorSize * 1.4 : 0);
-      let top = bottom - h;
+      const p = place(w, h);
+      let top = p.bottom - h;
       if (label) {
-        plainText(label, cx, top, labelSize, "rgba(255,255,255,0.9)", { shadow: true });
+        plainText(label, p.x, top, labelSize, "rgba(255,255,255,0.9)", { shadow: true });
         top += labelSize * 1.3;
       }
-      styledDate(date, top, dateSize);
-      if (author) plainText(author, cx, top + dateSize * 1.25, authorSize, "rgba(255,255,255,0.9)", { shadow: true });
+      styledDate(date, top, dateSize, p.x);
+      if (author) plainText(author, p.x, top + dateSize * 1.25, authorSize, "rgba(255,255,255,0.9)", { shadow: true });
       break;
     }
     case "calendar": {
@@ -705,21 +738,22 @@ function drawDateBadge(ctx, area, isoDate, overlay, bottom) {
       const bodyH = bodySize * 1.4 + (label ? 34 * u : 12 * u);
       const w = Math.max(measure(body, textFont(bodySize, 800)) + 64 * u, 240 * u);
       const h = headH + bodyH;
-      const top = bottom - h - (author ? 36 * u : 0);
+      const p = place(w, h);
+      const top = p.bottom - h - (author ? 36 * u : 0);
       ctx.shadowColor = "rgba(0,0,0,0.45)";
       ctx.shadowBlur = 12 * u;
       ctx.shadowOffsetY = 4 * u;
       ctx.fillStyle = "#ffffff";
-      roundedRect(ctx, cx - w / 2, top, w, h, 14 * u);
+      roundedRect(ctx, p.x - w / 2, top, w, h, 14 * u);
       ctx.shadowColor = "transparent";
       ctx.fillStyle = "#e53935";
       ctx.beginPath();
-      ctx.roundRect(cx - w / 2, top, w, headH, [14 * u, 14 * u, 0, 0]);
+      ctx.roundRect(p.x - w / 2, top, w, headH, [14 * u, 14 * u, 0, 0]);
       ctx.fill();
-      plainText(head, cx, top + (headH - 28 * u) / 2, 28 * u, "#ffffff", { weight: 700 });
-      if (body) plainText(body, cx, top + headH + bodySize * 0.2, bodySize, "#222222", { weight: 800 });
-      if (label) plainText(label, cx, top + headH + bodySize * 1.4, 20 * u, "#888888");
-      if (author) plainText(author, cx, top + h + 8 * u, authorSize, "rgba(255,255,255,0.9)", { shadow: true });
+      plainText(head, p.x, top + (headH - 28 * u) / 2, 28 * u, "#ffffff", { weight: 700 });
+      if (body) plainText(body, p.x, top + headH + bodySize * 0.2, bodySize, "#222222", { weight: 800 });
+      if (label) plainText(label, p.x, top + headH + bodySize * 1.4, 20 * u, "#888888");
+      if (author) plainText(author, p.x, top + h + 8 * u, authorSize, "rgba(255,255,255,0.9)", { shadow: true });
       break;
     }
     case "stamp": {
@@ -728,8 +762,9 @@ function drawDateBadge(ctx, area, isoDate, overlay, bottom) {
       const labelH = label ? labelSize * 1.2 : 0;
       const w = Math.max(measure(date, textFont(dateSize, 800)), label ? measure(label, textFont(labelSize)) : 0) + 56 * u;
       const h = labelH + dateSize * 1.3 + 32 * u;
-      const top = bottom - h - (author ? 40 * u : 0);
-      ctx.translate(cx, top + h / 2);
+      const p = place(w, h);
+      const top = p.bottom - h - (author ? 40 * u : 0);
+      ctx.translate(p.x, top + h / 2);
       ctx.rotate((-5 * Math.PI) / 180);
       ctx.fillStyle = "rgba(255,255,255,0.12)";
       ctx.fillRect(-w / 2, -h / 2, w, h);
@@ -741,7 +776,7 @@ function drawDateBadge(ctx, area, isoDate, overlay, bottom) {
       if (label) plainText(label, 0, -h / 2 + 18 * u, labelSize, red, { weight: 700 });
       plainText(date, 0, -h / 2 + 16 * u + labelH, dateSize, red, { weight: 800 });
       ctx.setTransform(1, 0, 0, 1, 0, 0);
-      if (author) plainText(author, cx, top + h + 12 * u, authorSize, "rgba(255,255,255,0.9)", { shadow: true });
+      if (author) plainText(author, p.x, top + h + 12 * u, authorSize, "rgba(255,255,255,0.9)", { shadow: true });
       break;
     }
     case "digital": {
@@ -752,19 +787,20 @@ function drawDateBadge(ctx, area, isoDate, overlay, bottom) {
       const authorH = author ? authorSize * 1.5 : 0;
       const w = Math.max(measure(date, textFont(dateSize, 700, mono)), label ? measure(label, textFont(labelSize)) : 0) + 56 * u;
       const h = labelH + dateSize * 1.3 + authorH + 24 * u;
-      const top = bottom - h;
+      const p = place(w, h);
+      const top = p.bottom - h;
       ctx.fillStyle = "rgba(0,0,0,0.85)";
       ctx.strokeStyle = "rgba(57,255,20,0.6)";
       ctx.lineWidth = 2 * u;
-      roundedRect(ctx, cx - w / 2, top, w, h, 10 * u);
-      ctx.strokeRect(cx - w / 2 + 4 * u, top + 4 * u, w - 8 * u, h - 8 * u);
-      if (label) plainText(label, cx, top + 14 * u, labelSize * 0.85, "rgba(57,255,20,0.7)");
+      roundedRect(ctx, p.x - w / 2, top, w, h, 10 * u);
+      ctx.strokeRect(p.x - w / 2 + 4 * u, top + 4 * u, w - 8 * u, h - 8 * u);
+      if (label) plainText(label, p.x, top + 14 * u, labelSize * 0.85, "rgba(57,255,20,0.7)");
       ctx.save();
       ctx.shadowColor = green;
       ctx.shadowBlur = 14 * u;
-      plainText(date, cx, top + 12 * u + labelH, dateSize, green, { weight: 700, font: mono });
+      plainText(date, p.x, top + 12 * u + labelH, dateSize, green, { weight: 700, font: mono });
       ctx.restore();
-      if (author) plainText(author, cx, top + 12 * u + labelH + dateSize * 1.3, authorSize, "rgba(57,255,20,0.75)");
+      if (author) plainText(author, p.x, top + 12 * u + labelH + dateSize * 1.3, authorSize, "rgba(57,255,20,0.75)");
       break;
     }
     default: {
@@ -774,8 +810,9 @@ function drawDateBadge(ctx, area, isoDate, overlay, bottom) {
       const dateW = measure(date, textFont(s, dateWeight, style.font));
       const w = Math.max(dateW, label ? measure(label, textFont(labelSize)) : 0, author ? measure(author, textFont(authorSize)) : 0) + 48 * u + accent;
       const h = labelH + s * 1.15 + (author ? 40 * u : 0) + 10 * u;
-      const top = bottom - h;
-      const left = cx - w / 2;
+      const p = place(w, h);
+      const top = p.bottom - h;
+      const left = p.x - w / 2;
       if (layout === "glass") {
         ctx.shadowColor = "rgba(0,0,0,0.35)";
         ctx.shadowBlur = 16 * u;
@@ -797,7 +834,7 @@ function drawDateBadge(ctx, area, isoDate, overlay, bottom) {
           ctx.fill();
         }
       }
-      const textCx = cx + accent / 2;
+      const textCx = p.x + accent / 2;
       const labelColor = layout === "glass" ? "rgba(255,255,255,0.88)" : "rgba(255,255,255,0.72)";
       if (label) plainText(label, textCx, top + 16 * u, labelSize, labelColor);
       styledDate(date, top + labelH, s, textCx);
